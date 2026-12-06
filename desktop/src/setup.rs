@@ -74,6 +74,8 @@ pub fn run(plan: Plan) -> ! {
         .with_resizable(false)
         .with_maximizable(false)
         .with_window_icon(window_icon())
+        // Shown once the web view is in, so a failure leaves no blank window.
+        .with_visible(false)
         .build(&event_loop);
     let window = match window {
         Ok(window) => window,
@@ -91,6 +93,7 @@ pub fn run(plan: Plan) -> ! {
         Ok(webview) => webview,
         Err(error) => no_webview(&error.to_string()),
     };
+    window.set_visible(true);
     window.set_focus();
 
     event_loop.run(move |event, _, flow| {
@@ -240,27 +243,62 @@ pub(crate) fn window_icon() -> Option<tao::window::Icon> {
 }
 
 /// Windows without the WebView2 runtime can't draw any of Carryover's
-/// windows. Windows 11 includes it; some Windows 10 PCs don't.
+/// windows. Windows 11 includes it, but it can be missing or removed.
 fn no_webview(error: &str) -> ! {
     #[cfg(windows)]
     {
-        let install = message(
-            "Carryover needs Microsoft Edge WebView2",
-            "Carryover needs Microsoft's WebView2 Runtime to show its windows, and this PC \
-             doesn't have it.\n\nOpen Microsoft's download page now? Install the \
-             \"Evergreen Bootstrapper\", then open Carryover again.",
-            true,
-        );
-        if install {
-            let _ = std::process::Command::new("explorer.exe")
-                .arg("https://developer.microsoft.com/microsoft-edge/webview2/")
-                .spawn();
-        }
         eprintln!("couldn't create the web view: {error}");
+        if offer_webview() {
+            // Setup again, now that it can draw.
+            let mut args = std::env::args_os().skip(1);
+            if let Ok(program) = std::env::current_exe() {
+                let _ = std::process::Command::new(program).args(&mut args).spawn();
+            }
+        }
         std::process::exit(1);
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fail(&format!("Carryover couldn't open its window: {error}"))
+}
+
+/// After a window failed to open: when that's because the WebView2 Runtime
+/// is missing, offers to install it. Returns whether it's now installed.
+#[cfg(windows)]
+pub fn offer_webview() -> bool {
+    use crate::webview2;
+    if webview2::is_installed() {
+        // Something else stopped the window; installing won't help.
+        return false;
+    }
+    let install = message(
+        "Carryover needs Microsoft Edge WebView2",
+        "Carryover needs Microsoft's WebView2 Runtime to show its windows, and this PC \
+         doesn't have it.\n\nInstall it now? It's free from Microsoft and takes a minute.",
+        true,
+    );
+    if !install {
+        return false;
+    }
+    match webview2::install(&std::env::temp_dir()) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("{error}");
+            let open_page = message(
+                "Carryover needs Microsoft Edge WebView2",
+                &format!(
+                    "{error}\n\nOpen Microsoft's download page? Install the \
+                     \"Evergreen Bootstrapper\", then open Carryover again."
+                ),
+                true,
+            );
+            if open_page {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(webview2::DOWNLOAD_PAGE)
+                    .spawn();
+            }
+            false
+        }
+    }
 }
 
 pub fn fail(text: &str) -> ! {

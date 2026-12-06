@@ -25,5 +25,7 @@ pub mod setup;
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub mod tray;
 pub mod update;
+#[cfg(windows)]
+pub mod webview2;
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub mod window;

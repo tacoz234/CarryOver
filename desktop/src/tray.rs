@@ -103,6 +103,13 @@ pub fn run(app: Arc<App>, open_window: bool) -> ! {
     // open it straight back up.
     #[cfg(any(windows, target_os = "linux"))]
     let mut panel_hidden_at: Option<Instant> = None;
+    // Windows: whether this run already offered to install WebView2.
+    #[cfg(windows)]
+    let mut webview_offered = false;
+    // Windows: the icon shows the plain menu instead of the panel, which
+    // can't draw without WebView2, so Pause and Quit still work.
+    #[cfg(windows)]
+    let mut native_menu = false;
 
     event_loop.run(move |event, target, flow| {
         if let Some(code) = exiting {
@@ -122,7 +129,14 @@ pub fn run(app: Arc<App>, open_window: bool) -> ! {
                 #[cfg(target_os = "linux")]
                 let built = crate::linux_desktop::Tray::new(proxy.clone());
                 match built {
-                    Ok(icon) => tray = Some(icon),
+                    Ok(icon) => {
+                        #[cfg(windows)]
+                        if !crate::webview2::is_installed() {
+                            icon.set_menu(Some(Box::new(items.menu.clone())));
+                            native_menu = true;
+                        }
+                        tray = Some(icon);
+                    }
                     Err(error) => eprintln!("couldn't show the tray icon: {error:#}"),
                 }
                 if open_window {
@@ -289,6 +303,7 @@ pub fn run(app: Arc<App>, open_window: bool) -> ! {
                 rect,
                 ..
             } = event
+                && !native_menu
             {
                 let just_hid =
                     panel_hidden_at.is_some_and(|at| at.elapsed() < Duration::from_millis(400));
@@ -332,8 +347,34 @@ pub fn run(app: Arc<App>, open_window: bool) -> ! {
             }
             if window.is_none() {
                 match Window::open(target, proxy.clone(), Some(tab)) {
-                    Ok(opened) => window = Some(opened),
-                    Err(error) => eprintln!("couldn't open the window: {error:#}"),
+                    Ok(opened) => {
+                        window = Some(opened);
+                        // WebView2 works now, so the icon can open the panel again.
+                        #[cfg(windows)]
+                        if native_menu {
+                            native_menu = false;
+                            if let Some(icon) = &tray {
+                                icon.set_menu(None);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("couldn't open the window: {error:#}");
+                        #[cfg(windows)]
+                        if !webview_offered {
+                            // Asked once per run, off the event loop so
+                            // syncing and the icon keep working meanwhile.
+                            webview_offered = true;
+                            let proxy = proxy.clone();
+                            std::thread::spawn(move || {
+                                if crate::setup::offer_webview() {
+                                    let _ = proxy.send_event(UserEvent::Control(
+                                        crate::control::Command::Open,
+                                    ));
+                                }
+                            });
+                        }
+                    }
                 }
             } else if let Some(window) = &mut window {
                 window.show_tab(tab);

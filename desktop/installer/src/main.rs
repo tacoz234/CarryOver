@@ -12,6 +12,11 @@ use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+#[path = "../../src/webview2.rs"]
+#[allow(dead_code)] // The download page is for Carryover itself.
+mod webview2;
+
 const PROGRAM: &[u8] = include_bytes!(env!("CARRYOVER_EXE"));
 const LOADER: &[u8] = include_bytes!(env!("CARRYOVER_LOADER"));
 
@@ -38,6 +43,14 @@ fn run() -> Result<(), String> {
     // Antivirus can remove the program right after it lands.
     if !program.exists() {
         return Err(blocked(&folder));
+    }
+    // Carryover's windows, setup's included, need Microsoft's WebView2
+    // Runtime. If this fails, setup explains and offers it again.
+    #[cfg(windows)]
+    if !webview2::is_installed()
+        && let Err(error) = webview2::install(&std::env::temp_dir())
+    {
+        eprintln!("{error}");
     }
     std::process::Command::new(&program)
         .arg("setup")

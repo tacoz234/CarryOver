@@ -45,6 +45,8 @@ impl Window {
             .with_inner_size(LogicalSize::new(760.0, 540.0))
             .with_min_inner_size(LogicalSize::new(600.0, 420.0))
             .with_window_icon(crate::setup::window_icon())
+            // Shown once the web view is in, so a failure leaves no blank window.
+            .with_visible(false)
             .build(target)?;
         let builder = WebViewBuilder::new()
             .with_html(PAGE)
@@ -53,6 +55,7 @@ impl Window {
                 let _ = proxy.send_event(UserEvent::Request(request.into_body()));
             });
         let webview = build_webview(builder, &window)?;
+        window.set_visible(true);
         Ok(Self {
             window,
             webview,

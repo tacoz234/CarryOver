@@ -121,7 +121,7 @@ public struct SyncClient: Sendable {
         self.device = device
         self.name = name
         self.remembered = remembered
-        self.known = known
+        self.known = Presence.fitting(known)
         self.endpoints = endpoints ?? { await Discovery.find(group: group) }
     }
 
@@ -139,6 +139,7 @@ public struct SyncClient: Sendable {
     public func send(_ content: Content) async throws -> (Sent, [Address]) {
         let limit = if case .image = content { maxImage } else { maxText }
         guard content.byteCount <= limit else { throw SyncError.tooLarge }
+        if case let .text(text) = content, isInviteLink(text) { throw SyncError.inviteLink }
         let id = Data((0..<16).map { _ in UInt8.random(in: .min ... .max) }).hex
         // Every device gets the same ID, so they apply it once even though it
         // arrives from more than one direction.
@@ -158,10 +159,12 @@ public struct SyncClient: Sendable {
         let reached = try await reach(stopWhen: { $0 != nil }) { peer -> Received? in
             try await peer.send(.latest)
             // No reply means the device hasn't seen a copy yet.
+            // Held to the same limits as sending, and invite links are never
+            // taken in, as on the desktop.
             switch try? await withTimeout(wait, { try await peer.receive() }) {
-            case let .clip(id, text)? where isValidClipID(id):
+            case let .clip(id, text)? where isValidClipID(id) && text.utf8.count <= maxText && !isInviteLink(text):
                 return Received(id: id, content: .text(text), from: peer.peerName, fromDevice: peer.peerDevice)
-            case let .image(id, png)? where isValidClipID(id):
+            case let .image(id, png)? where isValidClipID(id) && png.count <= maxImage:
                 return Received(id: id, content: .image(png), from: peer.peerName, fromDevice: peer.peerDevice)
             default: return nil
             }
@@ -181,7 +184,11 @@ public struct SyncClient: Sendable {
 
     struct Attempt<T: Sendable>: Sendable {
         var reached: [Reached<T>] = []
-        var failures: [Error] = []
+        /// From addresses remembered or carried in an invite. One of these may
+        /// now belong to someone else's computer, as on another Wi-Fi network.
+        var rememberedFailures: [Error] = []
+        /// From computers Bonjour found advertising this group's tag.
+        var discoveredFailures: [Error] = []
         var foundAny = false
     }
 
@@ -198,9 +205,9 @@ public struct SyncClient: Sendable {
             var devices = Set<String>()
             return combined.reached.filter { devices.insert($0.device).inserted }
         }
-        if combined.failures.contains(where: { ($0 as? ProtocolError) == .authenticationFailed }) {
-            throw SyncError.wrongCode
-        }
+        let rejected = { (failures: [Error]) in failures.contains { ($0 as? ProtocolError) == .authenticationFailed } }
+        if rejected(combined.discoveredFailures) { throw SyncError.wrongCode }
+        if rejected(combined.rememberedFailures) { throw SyncError.rejectedAtSavedAddress }
         throw combined.foundAny ? SyncError.unreachable : SyncError.noDevices
     }
 
@@ -216,7 +223,7 @@ public struct SyncClient: Sendable {
         if !remembered.isEmpty {
             // Short timeout, because a stale address shouldn't delay the search.
             let targets = remembered.compactMap(\.endpoint)
-            (attempt.reached, attempt.failures) = await each(targets, timeout: .milliseconds(1500), stopWhen: stopWhen, body)
+            (attempt.reached, attempt.rememberedFailures) = await each(targets, timeout: .milliseconds(1500), stopWhen: stopWhen, body)
             attempt.foundAny = !attempt.reached.isEmpty
             // Fetching needs only one answer. Returning cancels the search.
             if Task.isCancelled || attempt.reached.contains(where: { stopWhen($0.value) }) { return attempt }
@@ -231,7 +238,7 @@ public struct SyncClient: Sendable {
         }
         let (reached, failed) = await each(fresh, timeout: .seconds(4), stopWhen: stopWhen, body)
         attempt.reached += reached
-        attempt.failures += failed
+        attempt.discoveredFailures += failed
         attempt.foundAny = attempt.foundAny || !found.isEmpty
         return attempt
     }
@@ -279,5 +286,10 @@ public enum SyncError: Error, Equatable {
     case noDevices
     case unreachable
     case wrongCode
+    /// Only a remembered address refused the group. It may be another
+    /// computer now, or this computer may have started a new group.
+    case rejectedAtSavedAddress
     case tooLarge
+    /// Invite links hold the group key, so they aren't sent.
+    case inviteLink
 }

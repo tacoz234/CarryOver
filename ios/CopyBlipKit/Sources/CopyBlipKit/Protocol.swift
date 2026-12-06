@@ -36,8 +36,9 @@ public struct Presence: Codable, Equatable, Sendable {
         device = try c.decode(String.self, forKey: .device)
         name = try c.decode(String.self, forKey: .name)
         connected = try c.decode(Bool.self, forKey: .connected)
-        // Seconds since 1970, as computers send it.
-        lastSeen = Date(timeIntervalSince1970: try c.decode(Double.self, forKey: .lastSeen))
+        // Seconds since 1970, as computers send it. Kept in range, so a bad
+        // value can't trap when it's sent on as a UInt64.
+        lastSeen = Date(timeIntervalSince1970: Self.seconds(try c.decode(Double.self, forKey: .lastSeen)))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -45,8 +46,49 @@ public struct Presence: Codable, Equatable, Sendable {
         try c.encode(device, forKey: .device)
         try c.encode(name, forKey: .name)
         try c.encode(connected, forKey: .connected)
-        try c.encode(UInt64(max(0, lastSeen.timeIntervalSince1970)), forKey: .lastSeen)
+        try c.encode(UInt64(Self.seconds(lastSeen.timeIntervalSince1970)), forKey: .lastSeen)
     }
+
+    /// Clamps to 1970 through 2106, which always fits the desktop's u64.
+    static func seconds(_ value: Double) -> Double {
+        value.isFinite ? min(max(0, value), Double(UInt32.max)) : 0
+    }
+
+    /// At most `maxKnownDevices`, keeping the first ones, with IDs no longer
+    /// than `maxDeviceIDBytes` and names cut to `maxDeviceNameBytes`. Keeps a
+    /// hello well under `maxHelloFrame`, however much peers reported.
+    public static func fitting(_ devices: [Presence]) -> [Presence] {
+        Array(devices.lazy.filter(\.hasValidID).map(\.clipped).prefix(maxKnownDevices))
+    }
+
+    var hasValidID: Bool { isValidDeviceID(device) }
+
+    var clipped: Presence {
+        Presence(device: device, name: clippedDeviceName(name), connected: connected, lastSeen: lastSeen)
+    }
+}
+
+/// How many devices a hello lists. Matches the desktop's mDNS dialer cap.
+public let maxKnownDevices = 64
+/// Device IDs are UUIDs, so anything much longer isn't one.
+public let maxDeviceIDBytes = 128
+public let maxDeviceNameBytes = 256
+
+public func isValidDeviceID(_ id: String) -> Bool {
+    (1...maxDeviceIDBytes).contains(id.utf8.count)
+}
+
+/// Cuts `name` to at most `maxDeviceNameBytes` of UTF-8, on a character boundary.
+public func clippedDeviceName(_ name: String) -> String {
+    guard name.utf8.count > maxDeviceNameBytes else { return name }
+    var result = ""
+    var bytes = 0
+    for character in name {
+        bytes += character.utf8.count
+        guard bytes <= maxDeviceNameBytes else { break }
+        result.append(character)
+    }
+    return result
 }
 
 public enum Message: Equatable, Sendable {

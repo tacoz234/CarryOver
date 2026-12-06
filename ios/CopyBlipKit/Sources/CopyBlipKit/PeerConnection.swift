@@ -4,6 +4,8 @@ import Network
 public enum ConnectionError: Error {
     case closed
     case timedOut
+    /// The address isn't on this network, so nothing is sent to it.
+    case notLocal
 }
 
 /// One authenticated connection to a desktop agent. The phone always dials.
@@ -29,18 +31,25 @@ public final class PeerConnection: @unchecked Sendable {
     public func open(group: GroupKey, device: String, name: String, devices: [Presence] = [], timeout: Duration = .seconds(4)) async throws {
         try await withTimeout(timeout) { [self] in
             try await waitUntilReady()
+            // Bonjour answers can name any address. Only devices on this network
+            // are sent anything, matching the desktop's discovery.
+            if let path = connection.currentPath, !isLocalPeer(remote: path.remoteEndpoint, local: path.localEndpoint) {
+                throw ConnectionError.notLocal
+            }
             let nonce = Handshake.newNonce()
             try await write(Handshake.hello(nonce: nonce))
             let peerHello = try await read(exactly: Handshake.helloLength)
             (sealer, opener) = try Handshake.keys(group: group, ourNonce: nonce, peerHello: peerHello, role: .initiator)
             try await send(.hello(device: device, name: name, devices: devices))
             // Nothing is shared until the peer proves it holds the group key.
-            guard case let .hello(peerDevice, peerName, devices) = try await receive(limit: maxHelloFrame) else {
+            // Its first message must be its hello, as the desktop requires.
+            guard case let .hello(peerDevice, peerName, devices) = try await nextMessage(limit: maxHelloFrame),
+                  isValidDeviceID(peerDevice) else {
                 throw ProtocolError.unexpectedMessage
             }
             self.peerDevice = peerDevice
-            self.peerName = peerName
-            reported = devices
+            self.peerName = clippedDeviceName(peerName)
+            reported = Presence.fitting(devices)
             if case let .hostPort(host, port)? = connection.currentPath?.remoteEndpoint {
                 // Drops the interface suffix, e.g. "%en0", which is only valid on this connection.
                 let name = "\(host)".split(separator: "%").first.map(String.init) ?? "\(host)"
@@ -61,16 +70,21 @@ public final class PeerConnection: @unchecked Sendable {
     /// Frames longer than `limit` end the connection.
     public func receive(limit: Int = maxFrame) async throws -> Message {
         while true {
-            guard var opener else { throw ConnectionError.closed }
-            let length = try Opener.frameLength(header: try await read(exactly: 4), limit: limit)
-            let message = try opener.open(try await read(exactly: length))
-            self.opener = opener
+            let message = try await nextMessage(limit: limit)
             switch message {
             case .ping, .unknown: continue
-            case let .devices(devices): reported = devices
+            case let .devices(devices): reported = Presence.fitting(devices)
             default: return message
             }
         }
+    }
+
+    private func nextMessage(limit: Int) async throws -> Message {
+        guard var opener else { throw ConnectionError.closed }
+        let length = try Opener.frameLength(header: try await read(exactly: 4), limit: limit)
+        let message = try opener.open(try await read(exactly: length))
+        self.opener = opener
+        return message
     }
 
     /// Sends anything queued, then closes.
@@ -131,6 +145,32 @@ public final class PeerConnection: @unchecked Sendable {
             connection.cancel()
         }
     }
+}
+
+/// Whether `remote` is on this device's network: a private, link-local or
+/// loopback address, or an IPv6 address in the same /64 as `local`. Unknown
+/// endpoints, which have no address to check, are allowed.
+func isLocalPeer(remote: NWEndpoint?, local: NWEndpoint?) -> Bool {
+    guard case let .hostPort(host, _)? = remote else { return true }
+    switch host {
+    case let .ipv4(ip):
+        return isLocalIPv4(Array(ip.rawValue))
+    case let .ipv6(ip):
+        if let mapped = ip.asIPv4 { return isLocalIPv4(Array(mapped.rawValue)) }
+        let bytes = Array(ip.rawValue)
+        if ip.isLoopback || ip.isLinkLocal || bytes[0] & 0xfe == 0xfc { return true }
+        guard case let .hostPort(.ipv6(own), _)? = local else { return false }
+        return Array(own.rawValue).prefix(8) == bytes.prefix(8)
+    case .name:
+        return true
+    @unknown default:
+        return true
+    }
+}
+
+private func isLocalIPv4(_ b: [UInt8]) -> Bool {
+    b[0] == 10 || b[0] == 127 || (b[0] == 172 && (16...31).contains(b[1]))
+        || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254)
 }
 
 /// Runs `body`, cancelling it if it takes longer than `limit`.

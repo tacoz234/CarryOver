@@ -28,7 +28,7 @@ struct ContentView: View {
             Button(model.group == nil ? "Join" : "Switch") { model.acceptInvite() }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            let replaces = model.group == nil ? "" : " This replaces the group you're in now."
+            let replaces = model.group == nil ? "" : " This replaces the group you're in now, and clears its devices and recent items."
             Text("Only join groups made on your own computers.\(replaces)")
         }
     }
@@ -110,7 +110,7 @@ private struct SyncView: View {
 
                 LazyVGrid(columns: deviceColumns, spacing: 20) {
                     ForEach(model.devices) { device in
-                        DeviceTile(device: device, badge: badge(for: device.name), online: online(device))
+                        DeviceTile(device: device, badge: badge(for: device), online: online(device))
                     }
                     ActionTile(title: "Add a Device", symbol: "plus") { showingAddDevice = true }
                     ActionTile(title: "Get Latest", symbol: "arrow.down") { model.fetch() }
@@ -195,11 +195,12 @@ private struct SyncView: View {
         return online.contains(device.id)
     }
 
-    /// Marks the devices the last sync went to or came from.
-    private func badge(for name: String) -> DeviceTile.Badge? {
+    /// Marks the devices the last sync went to or came from, by device ID, so
+    /// two computers with the same name aren't both marked.
+    private func badge(for device: SyncModel.Device) -> DeviceTile.Badge? {
         switch model.status {
-        case let .sent(_, names) where names.contains(name): return DeviceTile.Badge.sent
-        case let .received(_, from) where from == name: return DeviceTile.Badge.received
+        case let .sent(_, _, ids) where ids.contains(device.id): return DeviceTile.Badge.sent
+        case let .received(_, _, id) where id == device.id: return DeviceTile.Badge.received
         default: return nil
         }
     }
@@ -429,21 +430,22 @@ private struct SettingsSheet: View {
                     }
                 }
                 Section {
+                    // Anchored here, so on iPad its popover points at this button.
                     Button("Leave Group", role: .destructive) { confirmingLeave = true }
+                        .confirmationDialog("Leave this group?", isPresented: $confirmingLeave, titleVisibility: .visible) {
+                            Button("Leave Group", role: .destructive) {
+                                dismiss()
+                                model.leave()
+                            }
+                        } message: {
+                            Text("This \(DeviceKind.name) stops syncing and forgets its devices and recent items until you join again.")
+                        }
                 }
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 Button("Done") { dismiss() }
-            }
-            .confirmationDialog("Leave this group?", isPresented: $confirmingLeave, titleVisibility: .visible) {
-                Button("Leave Group", role: .destructive) {
-                    dismiss()
-                    model.leave()
-                }
-            } message: {
-                Text("This \(DeviceKind.name) stops syncing and forgets its devices and recent items until you join again.")
             }
         }
     }
@@ -571,10 +573,10 @@ private struct StatusCard: View {
         case let .working(message):
             ProgressView()
             Text(message)
-        case let .sent(_, names):
+        case let .sent(_, names, _):
             Label("Sent to \(names.map(DeviceLook.name).joined(separator: ", "))", systemImage: "arrow.up.circle.fill")
                 .foregroundStyle(.green)
-        case let .received(_, name):
+        case let .received(_, name, _):
             Label("Copied from \(DeviceLook.name(name)), ready to paste", systemImage: "arrow.down.circle.fill")
                 .foregroundStyle(.blue)
         case .upToDate:

@@ -4,11 +4,11 @@ The app is version **0.4.0 (4)**, bundle ID `com.coledeterman.CopyBlip`, team `A
 
 ## Submitting 0.4.0 (4)
 
-Build 3 is uploaded but must not ship: it writes image clips to paths chosen by the sending device, and lets an unpaired device on the network make it allocate 24 MiB. Build 4 carries the fixes from the December 2026 security pass, along with the desktop's 0.4.1. None of the iOS app changes have been compiled yet, because the machine they were made on has no Xcode.
+Build 3 is uploaded but must not ship: it writes image clips to paths chosen by the sending device, and lets an unpaired device on the network make it allocate 24 MiB. Build 4 carries the fixes from the December 2026 security pass, along with the desktop's 0.4.1. It builds for iPhone and iPad simulators with no warnings, and `swift test` passes, including `ios/scripts/interop.sh` against two 0.4.1 desktop agents.
 
 In order:
 
-1. **Build and test (Mac with Xcode).** Open `ios/CopyBlip.xcodeproj`, build for an iPhone and an iPad simulator, and fix any compile errors. Check `SyncModel.swift` first: it has the largest change, keying devices by ID rather than name. Run `swift test` in `ios/CopyBlipKit`.
+1. **Test on hardware.** Simulators can't check the camera or the paste prompt. On a real iPhone and iPad, scan an invite QR code, copy in another app and open Carryover, and use Get Latest with Carryover beside another app in Split View.
 2. **Desktop 0.4.1.** Reviewers download the companion from `releases/latest`, so it ships first.
    - Build the Linux files on Linux with `desktop/scripts/package-linux.sh`.
    - Install MinGW: `brew install mingw-w64`.

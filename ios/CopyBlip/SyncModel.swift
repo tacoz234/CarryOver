@@ -11,6 +11,8 @@ private let log = Logger(subsystem: "com.coledeterman.CopyBlip", category: "sync
 @MainActor
 enum DeviceKind {
     static var name: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
+    /// The SF Symbol for this device.
+    static var symbol: String { UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone" }
 }
 
 @MainActor
@@ -19,8 +21,9 @@ final class SyncModel {
     enum Status: Equatable {
         case idle
         case working(String)
-        case sent(Preview, to: [String])
-        case received(Preview, from: String)
+        /// `devices` holds the IDs of the devices reached, for the tiles' badges.
+        case sent(Preview, to: [String], devices: Set<String>)
+        case received(Preview, from: String, device: String)
         case upToDate
         case failed(String)
     }
@@ -79,8 +82,12 @@ final class SyncModel {
 
     private static let historyLimit = 20
     private static let historyFolder: URL = {
-        let folder = URL.applicationSupportDirectory.appending(path: "History", directoryHint: .isDirectory)
+        var folder = URL.applicationSupportDirectory.appending(path: "History", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Clips stay on this device rather than going to iCloud or computer backups.
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? folder.setResourceValues(values)
         return folder
     }()
     private static var historyIndex: URL { historyFolder.appending(path: "history.json") }
@@ -91,6 +98,11 @@ final class SyncModel {
     /// Decoded once, since full-size images can be several megabytes.
     @ObservationIgnored private var thumbnails: [String: UIImage] = [:]
     private var running: Task<Void, Never>?
+    /// Tells apart overlapping calls to `run`, so only the last one clears `running`.
+    private var runCount = 0
+    /// Bumped when the group changes or is left, so a sync started for the old
+    /// group can't change what's shown for the new one.
+    private var generation = 0
     /// System alerts, including the paste prompt, make the app inactive and then
     /// active again. Only a real open, from launch or the background, should sync.
     private var syncedSinceOpen = false
@@ -118,8 +130,8 @@ final class SyncModel {
         // Left by versions that could sync away from home.
         defaults.removeObject(forKey: "manualAddresses")
         defaults.removeObject(forKey: "relay")
-        devices = defaults.data(forKey: "devices")
-            .flatMap { try? JSONDecoder().decode([Device].self, from: $0) } ?? []
+        devices = Self.bounded(defaults.data(forKey: "devices")
+            .flatMap { try? JSONDecoder().decode([Device].self, from: $0) } ?? [])
         history = (try? Data(contentsOf: Self.historyIndex))
             .flatMap { try? JSONDecoder().decode([HistoryItem].self, from: $0) }?
             .filter { isValidClipID($0.id) } ?? []
@@ -189,7 +201,7 @@ final class SyncModel {
         showingSetup = false
         pendingInvite = Invite(url.absoluteString)
         if pendingInvite == nil {
-            status = .failed("That Carryover link isn't valid. Make a new one with `copyblip invite`.")
+            status = .failed("That Carryover link isn't valid. Make a new one from Add a Device on one of your devices.")
         }
     }
 
@@ -209,6 +221,13 @@ final class SyncModel {
         guard Keychain.save(key.bytes) else {
             status = .failed("Couldn't securely save your group on this \(DeviceKind.name). Try again.")
             return false
+        }
+        if group != key {
+            // Nothing about the old group goes to the new one: not its
+            // devices, which a hello would list, nor its clips.
+            stopSyncing()
+            devices = []
+            clearHistory()
         }
         group = key
         if needsOnboarding { defaults.set(true, forKey: "onboardingPending") }
@@ -281,8 +300,9 @@ final class SyncModel {
 
     func leave() {
         Keychain.delete()
+        stopSyncing()
         group = nil
-        localConnectionVerified = false
+        lastClipID = nil
         needsOnboarding = true
         defaults.removeObject(forKey: "onboardingPending")
         addresses = []
@@ -297,6 +317,25 @@ final class SyncModel {
             let peers = addresses.filter { Address(inviteEndpoint: "\($0.host):\($0.port)") != nil }
                 .prefix(16).map { "&peer=\($0.host):\($0.port)" }.joined()
             return "carryover://join?code=\(key.pairingCode)\(peers)"
+        }
+    }
+
+    /// Abandons any sync in progress, which belongs to the group being left.
+    private func stopSyncing() {
+        generation += 1
+        running?.cancel()
+        running = nil
+        online = nil
+        localConnectionVerified = false
+    }
+
+    /// Most recent first, at most as many as a hello can list, and with names
+    /// cut to size. Lists saved by older versions may be longer.
+    private static func bounded(_ devices: [Device]) -> [Device] {
+        devices.prefix(maxKnownDevices).map { device in
+            var device = device
+            device.name = clippedDeviceName(device.name)
+            return device
         }
     }
 
@@ -315,6 +354,7 @@ final class SyncModel {
                 devices.insert(Device(name: peer.name, lastSeen: now, device: peer.device), at: 0)
             }
         }
+        if devices.count > maxKnownDevices { devices = Self.bounded(devices) }
         let names = peerNames ?? peers.map(\.name)
         var text: String?
         switch content {
@@ -426,8 +466,10 @@ final class SyncModel {
         if board.hasStrings {
             return board.string.map(Content.text)
         }
-        if let png = board.data(forPasteboardType: UTType.png.identifier) {
-            return .image(png)
+        // Checking the types doesn't read the clipboard, so a JPEG or HEIC copy
+        // is read once, as an image, with one paste prompt rather than two.
+        if board.contains(pasteboardTypes: [UTType.png.identifier]) {
+            return board.data(forPasteboardType: UTType.png.identifier).map(Content.image)
         }
         return board.image?.pngData().map(Content.image)
     }
@@ -437,8 +479,15 @@ final class SyncModel {
         // Marked handled only once it's out, so if no computer could be
         // reached, opening the app again sends it instead of skipping it.
         let changeCount = UIPasteboard.general.changeCount
-        run("Sending…") {
+        if case let .text(text) = content, isInviteLink(text) {
+            // Not offered again each time the app opens.
+            handledChangeCount = changeCount
+            status = .failed("Invite links hold your group's key, so Carryover doesn't send them. Scan the QR code in Add a Device instead.")
+            return
+        }
+        run("Sending…") { stillCurrent in
             let (sent, addresses) = try await client.send(content)
+            try stillCurrent()
             self.handledChangeCount = changeCount
             self.remember(addresses)
             self.saw(sent.seen)
@@ -449,7 +498,7 @@ final class SyncModel {
                 sent.to.map { (device: sent.seen.reachedIDs[$0], name: $0) }
             }
             self.record(.sent, content, id: sent.id, peers: peers, peerNames: sent.to)
-            return .sent(Self.preview(content), to: sent.to)
+            return .sent(Self.preview(content), to: sent.to, devices: Set(peers.map { $0.device ?? $0.name }))
         }
     }
 
@@ -490,14 +539,25 @@ final class SyncModel {
 
     func fetch() {
         guard let client else { return }
-        run("Checking your devices…") {
+        // A copy made while this runs, as in another app beside Carryover in
+        // Split View, is newer than anything fetched and isn't replaced.
+        let changeCount = UIPasteboard.general.changeCount
+        run("Checking your devices…") { stillCurrent in
             let (latest, addresses, seen) = try await client.latest()
+            try stillCurrent()
             self.remember(addresses)
             self.saw(seen)
             guard let received = latest, received.id != self.lastClipID else {
                 return .upToDate
             }
             let board = UIPasteboard.general
+            let from = (device: received.fromDevice, name: received.from)
+            guard board.changeCount == changeCount else {
+                // Kept in Recent, so it's a tap away.
+                self.lastClipID = received.id
+                self.record(.received, received.content, id: received.id, peers: [from])
+                return .failed("You copied something while this was arriving, so it's in Recent instead of on your clipboard.")
+            }
             switch received.content {
             case let .text(text): board.string = text
             case let .image(png): board.setItems([[UTType.png.identifier: png]])
@@ -505,8 +565,8 @@ final class SyncModel {
             self.lastClipID = received.id
             self.handledChangeCount = board.changeCount
             self.markAppWrite()
-            self.record(.received, received.content, id: received.id, peers: [(device: received.fromDevice, name: received.from)])
-            return .received(Self.preview(received.content), from: received.from)
+            self.record(.received, received.content, id: received.id, peers: [from])
+            return .received(Self.preview(received.content), from: received.from, device: received.fromDevice ?? received.from)
         }
     }
 
@@ -558,7 +618,8 @@ final class SyncModel {
             }
         }
         for report in others {
-            let lastSeen = report.connected ? now : report.lastSeen
+            // A date in the future would keep a device at the front for good.
+            let lastSeen = report.connected ? now : min(report.lastSeen, now)
             if let index = Self.matchingIndex(in: merged, device: report.device, name: report.name) {
                 if lastSeen >= merged[index].lastSeen {
                     merged[index].name = report.name
@@ -570,36 +631,77 @@ final class SyncModel {
             }
         }
         merged.sort { $0.lastSeen > $1.lastSeen }
+        merged = Self.bounded(merged)
         if merged != devices { devices = merged }
     }
 
-    private func run(_ message: String, _ work: @escaping @MainActor () async throws -> Status) {
+    /// Runs one sync at a time: a tap during an automatic sync waits for it.
+    /// `work` calls `stillCurrent` after each network step and stops if the
+    /// group changed meanwhile.
+    private func run(_ message: String, _ work: @escaping @MainActor (_ stillCurrent: @MainActor () throws -> Void) async throws -> Status) {
         status = .working(message)
-        // Gives the transfer time to finish if the user leaves the app right away.
-        let background = UIApplication.shared.beginBackgroundTask()
-        running = Task {
+        let generation = self.generation
+        let previous = running
+        runCount += 1
+        let id = runCount
+        let background = BackgroundTime()
+        let stillCurrent = { @MainActor [weak self] in
+            guard let self, self.generation == generation, !Task.isCancelled else { throw CancellationError() }
+        }
+        let task = Task {
+            await previous?.value
+            var outcome: Status?
             do {
-                status = try await work()
-                log.info("sync finished: \(String(describing: self.status), privacy: .private)")
-            } catch SyncError.noDevices {
-                localConnectionVerified = false
-                // Nothing answered, so nothing is known to be online.
-                online = []
-                status = .failed("No devices found. Make sure Carryover is running on your computer and you're on the same Wi-Fi.")
-            } catch SyncError.unreachable {
-                localConnectionVerified = false
-                online = []
-                status = .failed("Couldn't connect to your computer. Make sure Carryover is running on it.")
-            } catch SyncError.wrongCode {
-                online = []
-                status = .failed("Your computer rejected this \(DeviceKind.name). Leave the group and join again with the current pairing code.")
-            } catch SyncError.tooLarge {
-                status = .failed("That's too big to share. The limits are 1 MB of text or a 16 MB image.")
+                try stillCurrent()
+                outcome = try await work(stillCurrent)
             } catch {
-                status = .failed(error.localizedDescription)
+                // A sync for a group that was left says nothing about this one.
+                if self.generation == generation {
+                    outcome = status(for: error, cancelled: Task.isCancelled, expired: background.expired)
+                }
             }
-            running = nil
-            UIApplication.shared.endBackgroundTask(background)
+            if self.generation == generation, let outcome {
+                status = outcome
+                log.info("sync finished: \(String(describing: outcome), privacy: .private)")
+            }
+            if runCount == id { running = nil }
+            background.end()
+        }
+        running = task
+        // Gives the transfer time to finish if the user leaves the app right
+        // away, and stops it cleanly if iOS won't give it any longer.
+        background.begin { task.cancel() }
+    }
+
+    /// What to show for a failed sync, or nil to leave the status alone.
+    private func status(for error: Error, cancelled: Bool, expired: Bool) -> Status? {
+        if expired {
+            return .failed("Carryover stopped syncing when it went to the background. Open it again to retry.")
+        }
+        if cancelled || error is CancellationError { return nil }
+        switch error {
+        case SyncError.noDevices:
+            localConnectionVerified = false
+            // Nothing answered, so nothing is known to be online.
+            online = []
+            return .failed("No devices found. Make sure Carryover is running on your computer and you're on the same Wi-Fi.")
+        case SyncError.unreachable:
+            localConnectionVerified = false
+            online = []
+            return .failed("Couldn't connect to your computer. Make sure Carryover is running on it.")
+        case SyncError.wrongCode:
+            online = []
+            return .failed("Your computer rejected this \(DeviceKind.name). Leave the group and join again with the current pairing code.")
+        case SyncError.rejectedAtSavedAddress:
+            localConnectionVerified = false
+            online = []
+            return .failed("A computer this \(DeviceKind.name) synced with before didn't accept it. Check that you're on your usual Wi-Fi. If you started a new group on your computer, leave this one and join again.")
+        case SyncError.tooLarge:
+            return .failed("That's too big to share. The limits are 1 MB of text or a 16 MB image.")
+        case SyncError.inviteLink:
+            return .failed("Invite links hold your group's key, so Carryover doesn't send them. Scan the QR code in Add a Device instead.")
+        default:
+            return .failed(error.localizedDescription)
         }
     }
 
@@ -611,5 +713,28 @@ final class SyncModel {
         case let .image(png):
             return UIImage(data: png).map(Preview.image) ?? .text("An image")
         }
+    }
+}
+
+/// Background time for one sync, ended exactly once.
+@MainActor
+private final class BackgroundTime {
+    private var id = UIBackgroundTaskIdentifier.invalid
+    private(set) var expired = false
+
+    func begin(onExpiry: @escaping @MainActor () -> Void) {
+        id = UIApplication.shared.beginBackgroundTask { [weak self] in
+            MainActor.assumeIsolated {
+                self?.expired = true
+                onExpiry()
+                self?.end()
+            }
+        }
+    }
+
+    func end() {
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        id = .invalid
     }
 }

@@ -132,7 +132,7 @@ struct OnboardingView: View {
             HStack(spacing: 62) {
                 Image(systemName: "desktopcomputer").font(.system(size: 61, weight: .light))
                     .rotationEffect(.degrees(-8)).offset(y: 8)
-                Image(systemName: "iphone").font(.system(size: 65, weight: .light))
+                Image(systemName: DeviceKind.symbol).font(.system(size: 65, weight: .light))
                     .rotationEffect(.degrees(9)).offset(y: -9)
             }.foregroundStyle(.primary.opacity(0.7))
             RoundedRectangle(cornerRadius: 25, style: .continuous)
@@ -319,7 +319,7 @@ struct OnboardingView: View {
                     .foregroundStyle(Brand.accent)
             } else if !newGroup {
                 Label("No devices reached yet", systemImage: "wifi.exclamationmark").fontWeight(.semibold)
-                Text("Keep Carryover open on your other device, use the same Wi-Fi, and allow Local Network in Settings. If you used an older invite, scan a fresh QR code from the updated Mac app.")
+                Text("Keep Carryover open on your other device, use the same Wi-Fi, and allow Local Network in Settings. If you used an older invite, scan a fresh QR code from Carryover on your computer.")
                     .font(.callout).foregroundStyle(.secondary)
                 Button("Try Again") { Task { await checkConnection() } }.disabled(checkingConnection)
             } else {

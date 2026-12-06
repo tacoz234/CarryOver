@@ -110,7 +110,7 @@ private struct SyncView: View {
 
                 LazyVGrid(columns: deviceColumns, spacing: 20) {
                     ForEach(model.devices) { device in
-                        DeviceTile(device: device, badge: badge(for: device.name), online: online(device.name))
+                        DeviceTile(device: device, badge: badge(for: device.name), online: online(device))
                     }
                     ActionTile(title: "Add a Device", symbol: "plus") { showingAddDevice = true }
                     ActionTile(title: "Get Latest", symbol: "arrow.down") { model.fetch() }
@@ -190,9 +190,9 @@ private struct SyncView: View {
     }
 
     /// Nil when unknown: before the first sync, and for phones.
-    private func online(_ name: String) -> Bool? {
-        guard let online = model.online, !DeviceLook.isPhone(name) else { return nil }
-        return online.contains(name)
+    private func online(_ device: SyncModel.Device) -> Bool? {
+        guard let online = model.online, !DeviceLook.isPhone(device.name) else { return nil }
+        return online.contains(device.id)
     }
 
     /// Marks the devices the last sync went to or came from.
@@ -443,7 +443,7 @@ private struct SettingsSheet: View {
                     model.leave()
                 }
             } message: {
-                Text("This iPhone stops syncing and forgets its devices and recent items until you join again.")
+                Text("This \(DeviceKind.name) stops syncing and forgets its devices and recent items until you join again.")
             }
         }
     }
@@ -460,7 +460,7 @@ private struct AddDeviceSheet: View {
             ScrollView {
                 VStack(spacing: 20) {
                     if let link = model.inviteLink {
-                        Text("On another iPhone, open Carryover setup and choose Scan QR Code. You can also use the Camera app.")
+                        Text("On another iPhone or iPad, open Carryover setup and choose Scan QR Code. You can also use the Camera app.")
                             .multilineTextAlignment(.center)
                         if let qr = QRCode.image(for: link) {
                             Image(uiImage: qr)

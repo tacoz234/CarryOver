@@ -145,7 +145,7 @@ pub fn parse_code(code: &str) -> Result<GroupKey> {
 }
 
 #[cfg(unix)]
-fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = fs::OpenOptions::new()
@@ -154,13 +154,17 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(path)?;
+    // The mode only applies to new files. Files written by older versions
+    // may be readable by others.
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     file.write_all(contents)?;
     Ok(())
 }
 
 /// %APPDATA% is only readable by the user by default.
 #[cfg(not(unix))]
-fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(fs::write(path, contents)?)
 }
 

@@ -4,7 +4,6 @@ import ctypes
 import ctypes.util
 import os
 import re
-import socket
 import subprocess
 import sys
 import tempfile
@@ -27,10 +26,6 @@ def call(destination, path, interface, method, arguments=None):
 
 if call("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", "GetActive")[0]:
     raise SystemExit("KDE desktop is locked. Unlock it before running this test; locked XWayland windows cannot be inspected reliably.")
-
-with socket.socket() as connection:
-    if connection.connect_ex(("127.0.0.1", 47821)) == 0:
-        raise SystemExit("Another Carryover agent owns the control port; quit it before this isolated host check.")
 
 
 def wait(check, description):

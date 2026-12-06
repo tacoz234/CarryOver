@@ -31,6 +31,8 @@ ChaCha20-Poly1305 ciphertext and tag
 
 The nonce is 4 zero bytes followed by a big-endian `u64` frame counter, which starts at 0 for each direction. There's no associated data. A frame that fails authentication ends the connection.
 
+Each side's first frame, its `hello`, may be at most 256 KiB, since it's read before the sender has proven it holds the key. A longer length ends the connection before the frame is read. Later frames may be up to 24 MiB. A computer drops new incoming connections while 32 others are still waiting for a `hello`, and gives each connection 5 seconds in total to finish the nonce exchange and both `hello` frames.
+
 ## Messages
 
 The plaintext of each frame is one JSON object:
@@ -52,6 +54,7 @@ Each side's first frame is `hello`. Nothing else is sent until the peer's `hello
 
 ## Sync rules
 
+- A clip ID contains 1 to 64 lowercase ASCII hexadecimal digits (`0–9`, `a–f`). Devices generate 32-digit IDs and drop any `clip` or `image` with an invalid ID before applying or forwarding it.
 - A `clip` or `image` with an ID that's already been seen is dropped. Otherwise it's applied and forwarded to other connections. If the content is already on the clipboard, it isn't rewritten, but it's still forwarded: a device that was away when the content first went around may be reachable only through this one.
 - When a copy holds both text and an image, only the text is sent.
 - The most recent clip to arrive wins. Device clocks aren't used, so a wrong clock can't block a device.

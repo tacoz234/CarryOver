@@ -2,21 +2,29 @@
 use crate::clipboard::{Clipboard, Content};
 use crate::history::{Direction, History};
 use crate::protocol::{
-    GroupKey, MAX_IMAGE, MAX_TEXT, Message, Opener, Presence, Role, Sealer, handshake,
+    GroupKey, MAX_HELLO_FRAME, MAX_IMAGE, MAX_TEXT, Message, Opener, Presence, Role, Sealer,
+    handshake, is_valid_clip_id,
 };
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a connection has, in total, to finish the nonce exchange and
+/// both hellos.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Incoming connections that haven't yet proven they hold the group key.
+/// More are dropped on accept, so strangers on the network can't tie up
+/// unbounded threads and memory.
+const MAX_PENDING_HANDSHAKES: usize = 32;
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -37,6 +45,24 @@ fn to_message(id: String, content: Content) -> Message {
         Content::Text(text) => Message::Clip { id, text },
         Content::Image(png) => Message::Image { id, png },
     }
+}
+
+fn clip_id(message: &Message) -> Option<&str> {
+    match message {
+        Message::Clip { id, .. } | Message::Image { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
+/// Invite links carry the group key, so they stay on this computer.
+fn is_invite_link(text: &str) -> bool {
+    let text = text.trim().as_bytes();
+    ["carryover://join?", "copyblip://join?"]
+        .iter()
+        .any(|scheme| {
+            text.get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme.as_bytes()))
+        })
 }
 
 #[derive(Default)]
@@ -190,6 +216,66 @@ pub struct Hub {
     paused: AtomicBool,
     devices: Mutex<Devices>,
     pub history: Mutex<History>,
+    pending: Arc<AtomicUsize>,
+    max_pending: usize,
+}
+
+/// A place among the incoming connections still handshaking, given back
+/// when dropped.
+struct PendingSlot(Arc<AtomicUsize>);
+
+impl PendingSlot {
+    fn acquire(pending: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let slot = Self(pending.clone());
+        // Over the limit, dropping the slot takes the count back down.
+        (pending.fetch_add(1, Ordering::AcqRel) < max).then_some(slot)
+    }
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Gives every read and write the time left until `deadline`, so a peer
+/// that trickles bytes can't stretch the handshake past it.
+struct Deadline<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Deadline<'_> {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "handshake took too long",
+            ));
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.remaining()?;
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let left = self.remaining()?;
+        self.stream.set_write_timeout(Some(left))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 impl Hub {
@@ -208,6 +294,8 @@ impl Hub {
             paused: AtomicBool::new(false),
             devices: Mutex::new(Devices::default()),
             history: Mutex::new(History::default()),
+            pending: Arc::new(AtomicUsize::new(0)),
+            max_pending: MAX_PENDING_HANDSHAKES,
         })
     }
 
@@ -243,6 +331,7 @@ impl Hub {
         self.set_paused(true);
         *self.devices.lock().unwrap() = Devices::default();
         *self.history.lock().unwrap() = History::default();
+        self.state.lock().unwrap().last_clip = None;
     }
 
     /// Loads and keeps saving the clip history in `dir`.
@@ -257,6 +346,23 @@ impl Hub {
         // Marked as already shared, so the watcher doesn't send it.
         self.state.lock().unwrap().last_hash = Some(content.digest());
         self.clipboard.write(&content)
+    }
+
+    /// Removes one clip from the history, and drops it from `last_clip` if it
+    /// was the latest so peers can't fetch a deleted clip.
+    pub fn forget_clip(&self, id: &str) {
+        self.history.lock().unwrap().remove(id);
+        let mut state = self.state.lock().unwrap();
+        if state.last_clip.as_ref().and_then(clip_id) == Some(id) {
+            state.last_clip = None;
+        }
+    }
+
+    /// Clears the clip history and drops `last_clip` so peers can't fetch
+    /// anything the user cleared.
+    pub fn clear_history(&self) {
+        self.history.lock().unwrap().clear();
+        self.state.lock().unwrap().last_clip = None;
     }
 
     /// Drops a device from the list. It reappears if it connects again.
@@ -408,6 +514,9 @@ impl Hub {
             return;
         }
         state.last_hash = Some(digest);
+        if matches!(&content, Content::Text(text) if is_invite_link(text)) {
+            return;
+        }
         let id = hex::encode(rand::random::<[u8; 16]>());
         state.mark_seen(&id);
         eprintln!(
@@ -430,7 +539,7 @@ impl Hub {
     }
 
     fn remote_clip(&self, connection: u64, id: String, content: Content) {
-        if too_large(&content) || self.paused.load(Ordering::Relaxed) {
+        if !is_valid_clip_id(&id) || too_large(&content) || self.paused.load(Ordering::Relaxed) {
             return;
         }
         let mut state = self.state.lock().unwrap();
@@ -476,10 +585,14 @@ impl Hub {
         let hub = self.clone();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                // Dropping the stream closes it.
+                let Some(slot) = PendingSlot::acquire(&hub.pending, hub.max_pending) else {
+                    continue;
+                };
                 let hub = hub.clone();
                 thread::spawn(move || {
                     let peer = stream.peer_addr();
-                    if let Err(error) = hub.run_connection(stream, Role::Responder) {
+                    if let Err(error) = hub.run_connection(stream, Role::Responder, Some(slot)) {
                         eprintln!("connection from {peer:?} ended: {error:#}");
                     }
                 });
@@ -505,7 +618,7 @@ impl Hub {
                 for address in resolved {
                     if let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
                         delay = Duration::from_millis(250);
-                        if let Err(error) = hub.run_connection(stream, Role::Initiator) {
+                        if let Err(error) = hub.run_connection(stream, Role::Initiator, None) {
                             eprintln!("connection to {address} ended: {error:#}");
                         }
                         break;
@@ -517,14 +630,23 @@ impl Hub {
         });
     }
 
-    /// Runs one connection until it ends.
-    fn run_connection(&self, mut stream: TcpStream, role: Role) -> Result<()> {
+    /// Runs one connection until it ends. `slot`, held by incoming
+    /// connections, is given back once the peer's hello authenticates.
+    fn run_connection(
+        &self,
+        mut stream: TcpStream,
+        role: Role,
+        slot: Option<PendingSlot>,
+    ) -> Result<()> {
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        let (mut sealer, mut opener) = handshake(&mut stream, &self.key, role)?;
+        let mut timed = Deadline {
+            stream: &mut stream,
+            deadline: Instant::now() + HANDSHAKE_TIMEOUT,
+        };
+        let (mut sealer, mut opener) = handshake(&mut timed, &self.key, role)?;
         let devices = self.presence(&self.state.lock().unwrap());
         sealer.send(
-            &mut stream,
+            &mut timed,
             &Message::Hello {
                 device: self.device.clone(),
                 name: self.name.clone(),
@@ -532,17 +654,20 @@ impl Hub {
             },
         )?;
         // Nothing is shared until the peer proves it holds the group key.
+        // Until then, its frame is kept small.
         let Message::Hello {
             device,
             name,
             devices: reported,
-        } = opener.recv(&mut stream)?
+        } = opener.recv_limited(&mut timed, MAX_HELLO_FRAME)?
         else {
             bail!("peer skipped its hello");
         };
+        drop(slot);
         if device == self.device {
             return Ok(());
         }
+        stream.set_write_timeout(None)?;
         stream.set_read_timeout(Some(READ_TIMEOUT))?;
 
         let (sender, receiver) = mpsc::channel();
@@ -601,18 +726,21 @@ impl Hub {
             match opener.recv(stream)? {
                 Message::Clip { id, text } => self.remote_clip(connection, id, Content::Text(text)),
                 Message::Image { id, png } => self.remote_clip(connection, id, Content::Image(png)),
-                Message::Latest => {
-                    let state = self.state.lock().unwrap();
-                    if let (Some(clip), Some(peer)) =
-                        (&state.last_clip, state.peers.get(&connection))
-                    {
-                        let _ = peer.sender.send(clip.clone());
-                    }
-                }
+                Message::Latest => self.send_latest(connection),
                 Message::Devices { devices } => self.reported(connection, devices),
                 Message::Ping | Message::Unknown => {}
                 Message::Hello { .. } => bail!("unexpected hello"),
             }
+        }
+    }
+
+    fn send_latest(&self, connection: u64) {
+        if self.is_paused() {
+            return;
+        }
+        let state = self.state.lock().unwrap();
+        if let (Some(clip), Some(peer)) = (&state.last_clip, state.peers.get(&connection)) {
+            let _ = peer.sender.send(clip.clone());
         }
     }
 }
@@ -628,5 +756,278 @@ fn write_loop(mut stream: TcpStream, mut sealer: Sealer, messages: mpsc::Receive
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::MemoryClipboard;
+
+    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Reads the server's 37-byte nonce, or returns None if it hung up first.
+    fn server_nonce(stream: &mut TcpStream) -> Option<[u8; 37]> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut nonce = [0u8; 37];
+        match stream.read_exact(&mut nonce) {
+            Ok(()) => Some(nonce),
+            Err(error) => {
+                assert_ne!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+                assert_ne!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn pending_handshakes_are_capped() {
+        let key = [4; 32];
+        let mut hub = Hub::new(
+            key,
+            "a".into(),
+            "A".into(),
+            Arc::new(MemoryClipboard::default()),
+        );
+        Arc::get_mut(&mut hub).unwrap().max_pending = 2;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        hub.serve(listener);
+        let pending = || hub.pending.load(Ordering::Acquire);
+
+        let mut first = TcpStream::connect(address).unwrap();
+        let mut second = TcpStream::connect(address).unwrap();
+        assert!(server_nonce(&mut first).is_some());
+        assert!(server_nonce(&mut second).is_some());
+        wait_until("two pending", || pending() == 2);
+
+        let mut extra = TcpStream::connect(address).unwrap();
+        assert!(
+            server_nonce(&mut extra).is_none(),
+            "extra connection was served"
+        );
+        assert_eq!(pending(), 2);
+
+        // A stalled connection that leaves frees its place.
+        drop(first);
+        wait_until("one pending", || pending() == 1);
+
+        // A peer whose hello authenticates stops counting while it stays.
+        let mut peer = TcpStream::connect(address).unwrap();
+        let (mut sealer, mut opener) = handshake(&mut peer, &key, Role::Initiator).unwrap();
+        sealer
+            .send(
+                &mut peer,
+                &Message::Hello {
+                    device: "b".into(),
+                    name: "B".into(),
+                    devices: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            opener.recv(&mut peer).unwrap(),
+            Message::Hello { .. }
+        ));
+        wait_until("hello to release its place", || pending() == 1);
+        wait_until("peer connected", || {
+            hub.state.lock().unwrap().peers.len() == 1
+        });
+
+        let mut third = TcpStream::connect(address).unwrap();
+        assert!(server_nonce(&mut third).is_some());
+        wait_until("two pending again", || pending() == 2);
+        drop(second);
+        drop(third);
+        wait_until("none pending", || pending() == 0);
+        drop(peer);
+    }
+
+    #[test]
+    fn handshake_has_an_overall_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let mut timed = Deadline {
+            stream: &mut server,
+            deadline: Instant::now() + Duration::from_millis(300),
+        };
+        // The peer sends a byte every 100ms, under any per-read timeout.
+        let dripper = thread::spawn(move || {
+            let mut client = client;
+            for _ in 0..20 {
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let started = Instant::now();
+        let mut buffer = [0u8; 37];
+        let error = timed.read_exact(&mut buffer).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(server);
+        dripper.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_remote_ids_are_dropped_before_sync() {
+        let clipboard = Arc::new(MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard.clone());
+        let (sender, forwarded) = mpsc::channel();
+        hub.state.lock().unwrap().peers.insert(
+            2,
+            Peer {
+                device: "b".into(),
+                name: "B".into(),
+                sender,
+                reported: Vec::new(),
+            },
+        );
+
+        for id in ["../a", "/a", "", "ABC", "ａ", &"a".repeat(65)] {
+            hub.remote_clip(1, id.into(), Content::Text("text".into()));
+            hub.remote_clip(1, id.into(), Content::Image(vec![1]));
+        }
+        assert_eq!(clipboard.writes(), 0);
+        assert!(forwarded.try_recv().is_err());
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        assert!(hub.state.lock().unwrap().seen.is_empty());
+        assert_eq!(hub.history.lock().unwrap().version, 0);
+
+        for id in ["0", &"f".repeat(64)] {
+            hub.remote_clip(1, id.into(), Content::Text(id.into()));
+            assert_eq!(clipboard.current().as_deref(), Some(id));
+            assert!(matches!(forwarded.try_recv(), Ok(Message::Clip { id: got, .. }) if got == id));
+        }
+    }
+
+    fn hub_with_peer() -> (Arc<Hub>, mpsc::Receiver<Message>) {
+        let clipboard = Arc::new(MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard);
+        let (sender, received) = mpsc::channel();
+        hub.state.lock().unwrap().peers.insert(
+            2,
+            Peer {
+                device: "b".into(),
+                name: "B".into(),
+                sender,
+                reported: Vec::new(),
+            },
+        );
+        (hub, received)
+    }
+
+    #[test]
+    fn latest_is_not_answered_while_paused() {
+        let (hub, peer) = hub_with_peer();
+        hub.remote_clip(1, "a1".into(), Content::Text("secret".into()));
+        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a1"));
+
+        hub.send_latest(2);
+        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a1"));
+
+        hub.set_paused(true);
+        hub.send_latest(2);
+        assert!(peer.try_recv().is_err());
+
+        hub.set_paused(false);
+        hub.send_latest(2);
+        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a1"));
+    }
+
+    #[test]
+    fn deleting_or_clearing_history_drops_last_clip() {
+        let (hub, peer) = hub_with_peer();
+        hub.remote_clip(1, "a1".into(), Content::Text("first".into()));
+        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a1"));
+        hub.remote_clip(1, "a2".into(), Content::Text("second".into()));
+        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a2"));
+
+        // Deleting an older clip leaves the latest intact.
+        hub.forget_clip("a1");
+        assert!(hub.history.lock().unwrap().content("a1").is_err());
+        hub.send_latest(2);
+        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a2"));
+
+        // Deleting the latest clip drops last_clip too.
+        hub.forget_clip("a2");
+        assert!(hub.history.lock().unwrap().content("a2").is_err());
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        hub.send_latest(2);
+        assert!(peer.try_recv().is_err());
+
+        // Same for an image clip.
+        hub.remote_clip(1, "a3".into(), Content::Image(vec![1, 2, 3]));
+        assert!(matches!(peer.try_recv(), Ok(Message::Image { id, .. }) if id == "a3"));
+        hub.forget_clip("a3");
+        assert!(hub.history.lock().unwrap().content("a3").is_err());
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        hub.send_latest(2);
+        assert!(peer.try_recv().is_err());
+
+        // Clearing history drops last_clip.
+        hub.remote_clip(1, "a4".into(), Content::Text("cleared".into()));
+        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a4"));
+        hub.clear_history();
+        assert!(hub.history.lock().unwrap().content("a4").is_err());
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        hub.send_latest(2);
+        assert!(peer.try_recv().is_err());
+
+        // Leaving the group also drops last_clip.
+        hub.remote_clip(1, "a5".into(), Content::Text("left".into()));
+        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a5"));
+        hub.leave();
+        assert!(hub.is_paused());
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        hub.set_paused(false);
+        hub.send_latest(2);
+        assert!(peer.try_recv().is_err());
+    }
+
+    #[test]
+    fn copied_invite_links_are_not_sent_or_recorded() {
+        let clipboard = Arc::new(MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard.clone());
+        let (sender, peer) = mpsc::channel();
+        hub.state.lock().unwrap().peers.insert(
+            2,
+            Peer {
+                device: "b".into(),
+                name: "B".into(),
+                sender,
+                reported: Vec::new(),
+            },
+        );
+
+        for link in ["carryover://join?code=abc", "  COPYBLIP://join?code=abc\n"] {
+            clipboard.copy(link);
+            hub.local_change();
+        }
+        assert!(peer.try_recv().is_err());
+        assert_eq!(hub.history.lock().unwrap().version, 0);
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        assert!(hub.state.lock().unwrap().last_hash.is_some());
+
+        // Ordinary text still syncs.
+        clipboard.copy("hello");
+        hub.local_change();
+        assert!(matches!(peer.try_recv(), Ok(Message::Clip { text, .. }) if text == "hello"));
     }
 }

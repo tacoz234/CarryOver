@@ -5,6 +5,14 @@ public struct Received: Equatable, Sendable {
     public let id: String
     public let content: Content
     public let from: String
+    public let fromDevice: String?
+
+    init(id: String, content: Content, from: String, fromDevice: String? = nil) {
+        self.id = id
+        self.content = content
+        self.from = from
+        self.fromDevice = fromDevice
+    }
 }
 
 public struct Sent: Equatable, Sendable {
@@ -22,10 +30,13 @@ public struct Seen: Equatable, Sendable {
     public let devices: [Presence]
     /// Device IDs of the computers reached, by name.
     public let reachedIDs: [String: String]
+    /// Names of the computers reached, by device ID.
+    public let reachedDevices: [String: String]
 
-    init(reached: [String], reports: [[Presence]], reachedIDs: [String: String] = [:]) {
+    init(reached: [String], reports: [[Presence]], reachedIDs: [String: String] = [:], reachedDevices: [String: String] = [:]) {
         self.reached = reached
         self.reachedIDs = reachedIDs
+        self.reachedDevices = reachedDevices
         var merged: [String: Presence] = [:]
         for report in reports.joined() {
             guard let existing = merged[report.device] else {
@@ -46,7 +57,8 @@ public struct Seen: Equatable, Sendable {
         self.init(
             reached: reached.map(\.name),
             reports: reached.map(\.reported),
-            reachedIDs: Dictionary(reached.map { ($0.name, $0.device) }, uniquingKeysWith: { first, _ in first })
+            reachedIDs: Dictionary(reached.map { ($0.name, $0.device) }, uniquingKeysWith: { first, _ in first }),
+            reachedDevices: Dictionary(reached.map { ($0.device, $0.name) }, uniquingKeysWith: { first, _ in first })
         )
     }
 
@@ -147,8 +159,10 @@ public struct SyncClient: Sendable {
             try await peer.send(.latest)
             // No reply means the device hasn't seen a copy yet.
             switch try? await withTimeout(wait, { try await peer.receive() }) {
-            case let .clip(id, text)?: return Received(id: id, content: .text(text), from: peer.peerName)
-            case let .image(id, png)?: return Received(id: id, content: .image(png), from: peer.peerName)
+            case let .clip(id, text)? where isValidClipID(id):
+                return Received(id: id, content: .text(text), from: peer.peerName, fromDevice: peer.peerDevice)
+            case let .image(id, png)? where isValidClipID(id):
+                return Received(id: id, content: .image(png), from: peer.peerName, fromDevice: peer.peerDevice)
             default: return nil
             }
         }

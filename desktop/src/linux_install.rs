@@ -85,7 +85,10 @@ pub fn install_from_in(source: &Path, dir: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 pub fn uninstall() -> Result<()> {
-    crate::install::stop_running();
+    uninstall_in(&crate::config::default_dir()?)
+}
+pub fn uninstall_in(dir: &Path) -> Result<()> {
+    crate::install::stop_running_in(dir);
     remove_files()
 }
 

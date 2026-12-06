@@ -285,7 +285,7 @@ fn a_clip_from_the_phone_reaches_every_device() {
     wait_for("connection", || b.hub.peer_count() == 1);
     let (mut stream, mut sealer, _) = phone(&b);
     let clip = Message::Clip {
-        id: "from-phone".into(),
+        id: "a1".into(),
         text: "copied on iPhone".into(),
     };
     sealer.send(&mut stream, &clip).unwrap();
@@ -310,7 +310,7 @@ fn a_device_that_missed_a_clip_gets_it_when_the_phone_sends_it_again() {
     // The phone reaches only b, which already has it.
     let (mut stream, mut sealer, _) = phone(&b);
     let resend = Message::Clip {
-        id: "resend".into(),
+        id: "a2".into(),
         text: "copied while c was away".into(),
     };
     sealer.send(&mut stream, &resend).unwrap();
@@ -336,7 +336,7 @@ fn text_already_on_the_clipboard_is_not_rewritten() {
     let (mut stream, mut sealer, mut opener) = phone(&b);
     wait_for("phone", || b.hub.peer_count() == 2);
     let echo = Message::Clip {
-        id: "echo".into(),
+        id: "a3".into(),
         text: "same text".into(),
     };
     sealer.send(&mut stream, &echo).unwrap();
@@ -379,7 +379,7 @@ fn unknown_message_types_keep_the_connection() {
         .send(
             &mut stream,
             &Message::Clip {
-                id: "after".into(),
+                id: "a4".into(),
                 text: "still connected".into(),
             },
         )

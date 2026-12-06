@@ -235,7 +235,7 @@ fn launch(dir: PathBuf) -> Result<()> {
             dir,
         });
     }
-    if control::send(Command::Open) {
+    if control::send(&dir, Command::Open) {
         return Ok(());
     }
     // Not running, as after Quit: start it with its window open.
@@ -393,8 +393,8 @@ fn main() -> Result<()> {
                 let log = dir.join("copyblip.log");
                 hub.remember_devices(dir.join("devices.json"));
                 hub.keep_history(dir.join("history"));
-                let app = copyblip::app::App::start(hub, dir, config, log)?;
-                copyblip::tray::run(app, window);
+                let app = copyblip::app::App::start(hub, dir.clone(), config, log)?;
+                copyblip::tray::run(app, &dir, window);
             }
             loop {
                 std::thread::park();
@@ -441,7 +441,7 @@ This PC stays in your group, so                      installing Carryover again 
                     true,
                 );
                 if sure {
-                    match copyblip::install::uninstall() {
+                    match copyblip::install::uninstall_in(&dir) {
                         Ok(()) => {
                             copyblip::setup::message(
                                 "Uninstall Carryover",
@@ -462,7 +462,7 @@ This PC stays in your group, so                      installing Carryover again 
                     "Remove Carryover from this computer?\n\nYour group and clipboard history will be kept for reinstalling.",
                     true,
                 ) {
-                    match copyblip::linux_install::uninstall() {
+                    match copyblip::linux_install::uninstall_in(&dir) {
                         Ok(()) => {
                             copyblip::setup::message(
                                 "Uninstall Carryover",

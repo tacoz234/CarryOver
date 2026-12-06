@@ -35,7 +35,7 @@ public final class PeerConnection: @unchecked Sendable {
             (sealer, opener) = try Handshake.keys(group: group, ourNonce: nonce, peerHello: peerHello, role: .initiator)
             try await send(.hello(device: device, name: name, devices: devices))
             // Nothing is shared until the peer proves it holds the group key.
-            guard case let .hello(peerDevice, peerName, devices) = try await receive() else {
+            guard case let .hello(peerDevice, peerName, devices) = try await receive(limit: maxHelloFrame) else {
                 throw ProtocolError.unexpectedMessage
             }
             self.peerDevice = peerDevice
@@ -58,10 +58,11 @@ public final class PeerConnection: @unchecked Sendable {
 
     /// Next message other than a keepalive ping. Device lists are kept in
     /// `reported` rather than returned.
-    public func receive() async throws -> Message {
+    /// Frames longer than `limit` end the connection.
+    public func receive(limit: Int = maxFrame) async throws -> Message {
         while true {
             guard var opener else { throw ConnectionError.closed }
-            let length = try Opener.frameLength(header: try await read(exactly: 4))
+            let length = try Opener.frameLength(header: try await read(exactly: 4), limit: limit)
             let message = try opener.open(try await read(exactly: length))
             self.opener = opener
             switch message {

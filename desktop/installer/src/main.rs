@@ -7,7 +7,7 @@
 //! without WebView2Loader.dll in the same folder.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 const PROGRAM: &[u8] = include_bytes!(env!("CARRYOVER_EXE"));
 const LOADER: &[u8] = include_bytes!(env!("CARRYOVER_LOADER"));
 
-/// Where a running Carryover takes commands. See copyblip's control.rs.
-const CONTROL_PORT: u16 = 47821;
+/// Matches `copyblip::control`: 32-byte random hex token in `%APPDATA%\CopyBlip\control`.
+const CONTROL_TOKEN_LEN: usize = 64;
 
 fn main() {
     if let Err(message) = run() {
@@ -67,25 +67,52 @@ fn stop_running() {
         .status();
 }
 
-fn ask_to_quit() -> bool {
-    let address = (Ipv4Addr::LOCALHOST, CONTROL_PORT).into();
+fn control_endpoint() -> Option<(u16, String)> {
+    let base = std::env::var_os("APPDATA")?;
+    let path = PathBuf::from(base).join("CopyBlip").join("control");
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut parts = text.split_whitespace();
+    let port: u16 = parts.next()?.parse().ok()?;
+    let token = parts.next()?;
+    if port == 0
+        || token.len() != CONTROL_TOKEN_LEN
+        || !token.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || parts.next().is_some()
+    {
+        return None;
+    }
+    Some((port, token.to_owned()))
+}
+
+fn send_control(command: &str) -> bool {
+    let Some((port, token)) = control_endpoint() else {
+        return false;
+    };
+    let address = (Ipv4Addr::LOCALHOST, port).into();
     let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(500)) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    if writeln!(stream, "quit").is_err() {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    if stream
+        .write_all(format!("{token} {command}\n").as_bytes())
+        .is_err()
+    {
         return false;
     }
     let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply).is_ok() && reply.trim() == "ok"
+    BufReader::new((&stream).take(64))
+        .read_line(&mut reply)
+        .is_ok()
+        && reply.trim() == "ok"
+}
+
+fn ask_to_quit() -> bool {
+    send_control("quit")
 }
 
 fn is_listening() -> bool {
-    TcpStream::connect_timeout(
-        &(Ipv4Addr::LOCALHOST, CONTROL_PORT).into(),
-        Duration::from_millis(500),
-    )
-    .is_ok()
+    send_control("ping")
 }
 
 /// Writes a file, retrying while a copy that's still exiting holds it.

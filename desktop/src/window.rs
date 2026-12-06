@@ -46,12 +46,10 @@ impl Window {
             .with_min_inner_size(LogicalSize::new(600.0, 420.0))
             .with_window_icon(crate::setup::window_icon())
             .build(target)?;
-        let builder = WebViewBuilder::new()
-            .with_html(PAGE)
-            .with_devtools(cfg!(debug_assertions))
-            .with_ipc_handler(move |request| {
-                let _ = proxy.send_event(UserEvent::Request(request.into_body()));
-            });
+        let builder = app_webview(PAGE, move |body| {
+            let _ = proxy.send_event(UserEvent::Request(body));
+        })
+        .with_devtools(cfg!(debug_assertions));
         let webview = build_webview(builder, &window)?;
         Ok(Self {
             window,
@@ -153,9 +151,111 @@ pub fn qr_svg(text: &str) -> Result<String> {
     ))
 }
 
+/// The address of a page loaded with `with_html`. WKWebView (no base URL)
+/// and WebKitGTK (no base URI) load it at `about:blank`, and WebView2's
+/// `NavigateToString` gives the document an `about:blank` location too.
+const APP_PAGE: &str = "about:blank";
+
+/// A web view for one of Carryover's own pages, locked to that page.
+///
+/// wry gives `window.ipc` to whatever document is loaded, and the page is
+/// sent the invite link and clipboard history. So the view never leaves the
+/// page (no links, dropped files or other navigations), never opens other
+/// windows, and only takes messages from the page itself.
+pub(crate) fn app_webview<'a>(
+    html: &str,
+    on_message: impl Fn(String) + 'static,
+) -> WebViewBuilder<'a> {
+    WebViewBuilder::new()
+        .with_html(html)
+        .with_navigation_handler(|url| {
+            let allowed = is_app_page_navigation(&url);
+            if !allowed {
+                eprintln!("blocked navigation to {}", truncate(&url, 80));
+            }
+            allowed
+        })
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        // Handle drops ourselves (by ignoring them) so the OS doesn't open
+        // dropped files in the view. Windows ignores the return value and
+        // turns off external drops once a handler is set.
+        .with_drag_drop_handler(|_| true)
+        .with_ipc_handler(move |request| {
+            if is_app_page(&request.uri().to_string()) {
+                on_message(request.into_body());
+            } else {
+                eprintln!(
+                    "ignored a message from {}",
+                    truncate(&request.uri().to_string(), 80)
+                );
+            }
+        })
+}
+
+/// Whether the view may load `url`: only the inline page itself.
+fn is_app_page_navigation(url: &str) -> bool {
+    // WebView2 reports `NavigateToString` content as a `data:` URL when it
+    // starts loading. Elsewhere `data:` is never ours.
+    if cfg!(windows) && url.starts_with("data:text/html") {
+        return true;
+    }
+    url == APP_PAGE
+}
+
+/// Whether an IPC message came from the inline page.
+fn is_app_page(uri: &str) -> bool {
+    uri == APP_PAGE
+}
+
+fn truncate(text: &str, max: usize) -> &str {
+    match text.char_indices().nth(max) {
+        Some((index, _)) => &text[..index],
+        None => text,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_inline_page_may_load_or_send() {
+        assert!(is_app_page_navigation("about:blank"));
+        for url in [
+            "https://example.com/",
+            "file:///Users/someone/Downloads/page.html",
+            "about:srcdoc",
+            "carryover://join?code=00",
+            "",
+        ] {
+            assert!(!is_app_page_navigation(url), "{url}");
+            assert!(!is_app_page(url), "{url}");
+        }
+        assert_eq!(
+            is_app_page_navigation("data:text/html;charset=utf-8;base64,PGh0bWw+"),
+            cfg!(windows)
+        );
+        assert!(is_app_page("about:blank"));
+        assert!(!is_app_page("data:text/html;charset=utf-8;base64,PGh0bWw+"));
+    }
+
+    #[test]
+    fn ipc_uri_of_the_inline_page_round_trips() {
+        // wry builds an `http::Uri` from the sender's address.
+        let request = wry::http::Request::builder()
+            .uri(APP_PAGE)
+            .body(String::new())
+            .unwrap();
+        assert!(is_app_page(&request.uri().to_string()));
+    }
+
+    #[test]
+    fn pages_have_a_strict_content_security_policy() {
+        let csp = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'">"#;
+        for page in [PAGE, include_str!("setup.html"), include_str!("panel.html")] {
+            assert!(page.contains(csp));
+        }
+    }
 
     #[test]
     fn invite_qr_has_a_quiet_zone() {

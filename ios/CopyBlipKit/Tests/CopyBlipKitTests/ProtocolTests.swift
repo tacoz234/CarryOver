@@ -2,6 +2,15 @@
 import Foundation
 import Testing
 
+@Test func clipIDsAcceptOnlyOneTo64LowercaseHexDigits() {
+    for id in ["0", "0123456789abcdef", String(repeating: "a", count: 64)] {
+        #expect(isValidClipID(id))
+    }
+    for id in ["", "A", "ａ", "ab\n", "../a", "/a", #"C:\a"#, String(repeating: "f", count: 65)] {
+        #expect(!isValidClipID(id))
+    }
+}
+
 @Test func groupTagMatchesDesktop() {
     // Same value as group_tag_matches_reference_value in desktop/src/protocol.rs.
     #expect(GroupKey(bytes: Data(repeating: 1, count: 32)).tag == "22953167989813ac")
@@ -107,4 +116,11 @@ private func body(_ frame: Data) throws -> Data {
     #expect(Invite(group.pairingCode)?.addresses == [])
     let unsafe = Invite("carryover://join?code=\(group.pairingCode)&peer=example.com:80&peer=8.8.8.8:47820&peer=192.168.1.2:0")
     #expect(unsafe?.addresses == [])
+}
+
+@Test func helloFrameLengthIsCappedBeforeAuthentication() throws {
+    let header = { (length: Int) in withUnsafeBytes(of: UInt32(length).bigEndian) { Data($0) } }
+    #expect(throws: ProtocolError.self) { try Opener.frameLength(header: header(maxHelloFrame + 1), limit: maxHelloFrame) }
+    #expect(try Opener.frameLength(header: header(maxHelloFrame), limit: maxHelloFrame) == maxHelloFrame)
+    #expect(try Opener.frameLength(header: header(maxHelloFrame + 1)) == maxHelloFrame + 1)
 }

@@ -2,6 +2,14 @@
 import CryptoKit
 import Foundation
 
+public func isValidClipID(_ id: String) -> Bool {
+    let bytes = id.utf8
+    return (1...64).contains(bytes.count) && bytes.allSatisfy {
+        (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0)
+            || (UInt8(ascii: "a")...UInt8(ascii: "f")).contains($0)
+    }
+}
+
 /// A device a computer knows about, for showing who's online.
 public struct Presence: Codable, Equatable, Sendable {
     public let device: String
@@ -206,6 +214,9 @@ public enum Handshake {
 /// Matches the desktop's limits. Leaves room for maxImage in base64, and
 /// maxText after JSON escaping, which can grow text up to sixfold.
 public let maxFrame = 24 * 1024 * 1024
+/// Limit for the first frame, the peer's hello, which arrives before the peer
+/// has proven it holds the group key. Matches the desktop.
+public let maxHelloFrame = 256 * 1024
 public let maxText = 1024 * 1024
 public let maxImage = 16 * 1024 * 1024
 private let tagLength = 16
@@ -236,9 +247,9 @@ public struct Opener: Sendable {
     let key: SymmetricKey
     var counter: UInt64 = 0
 
-    public static func frameLength(header: Data) throws -> Int {
+    public static func frameLength(header: Data, limit: Int = maxFrame) throws -> Int {
         let length = Int(header.reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
-        guard header.count == 4, (tagLength...maxFrame).contains(length) else {
+        guard header.count == 4, (tagLength...min(limit, maxFrame)).contains(length) else {
             throw ProtocolError.badFrameLength(length)
         }
         return length

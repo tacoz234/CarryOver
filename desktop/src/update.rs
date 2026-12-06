@@ -12,9 +12,9 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -199,9 +199,35 @@ fn download_at(release: &Release, feed: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The running program's path, captured before any update replaces it on disk.
+/// On Linux, renaming over the running binary makes `/proc/self/exe` report
+/// `"<path> (deleted)"`.
+static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
+    if let Some(raw) = path.to_str()
+        && let Some(stripped) = raw.strip_suffix(" (deleted)")
+    {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
+fn executable() -> Result<PathBuf> {
+    if let Some(path) = EXECUTABLE.get() {
+        return Ok(path.clone());
+    }
+    let path = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    let path = strip_deleted_suffix(path);
+    let _ = EXECUTABLE.set(path.clone());
+    Ok(path)
+}
+
 /// Replaces the running program on disk. It keeps running until restarted.
 pub fn install(program: &[u8]) -> Result<()> {
-    replace(&std::env::current_exe()?, program)
+    replace(&executable()?, program)
 }
 
 #[cfg(unix)]
@@ -374,7 +400,7 @@ pub fn relaunch() -> Result<i32> {
         return Ok(75);
     }
     spawn_updated(
-        &std::env::current_exe()?,
+        &executable()?,
         &std::env::args_os().skip(1).collect::<Vec<_>>(),
     )
 }
@@ -416,6 +442,7 @@ pub struct Updater {
 
 impl Updater {
     pub fn start(automatic: bool) -> Arc<Self> {
+        let _ = executable();
         clean_up();
         let updater = Arc::new(Self {
             state: Mutex::new(State::Idle),
@@ -455,6 +482,10 @@ impl Updater {
 
     fn set(&self, state: State) {
         *self.state.lock().unwrap() = state;
+    }
+
+    pub fn fail(&self, message: impl Into<String>) {
+        self.set(State::Failed(message.into()));
     }
 
     fn run(&self, chosen: bool) {
@@ -561,6 +592,22 @@ mod tests {
     #[test]
     fn the_built_in_key_is_valid() {
         public_key().unwrap();
+    }
+
+    #[test]
+    fn strips_linux_deleted_suffix_from_executable_path() {
+        assert_eq!(
+            strip_deleted_suffix(PathBuf::from("/usr/local/bin/copyblip (deleted)")),
+            PathBuf::from("/usr/local/bin/copyblip")
+        );
+        assert_eq!(
+            strip_deleted_suffix(PathBuf::from("/usr/local/bin/copyblip")),
+            PathBuf::from("/usr/local/bin/copyblip")
+        );
+        assert_eq!(
+            strip_deleted_suffix(PathBuf::from("/tmp/dir (deleted)/copyblip")),
+            PathBuf::from("/tmp/dir (deleted)/copyblip")
+        );
     }
 
     #[test]

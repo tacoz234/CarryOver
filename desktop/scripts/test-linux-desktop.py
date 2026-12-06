@@ -68,9 +68,10 @@ def click(name, role="push button", partial=False):
     return n
 
 
-def control(command):
-    with socket.create_connection(("127.0.0.1", 47821), timeout=2) as sock:
-        sock.sendall((command + "\n").encode())
+def control(config_dir, command):
+    port_text, token = (Path(config_dir) / "control").read_text().split()
+    with socket.create_connection(("127.0.0.1", int(port_text)), timeout=2) as sock:
+        sock.sendall(f"{token} {command}\n".encode())
         assert sock.recv(100).startswith(b"ok")
 
 
@@ -279,8 +280,8 @@ with tempfile.TemporaryDirectory(prefix="carryover-desktop-") as tmp:
         print("PASS: graphical uninstall stops agent, removes launcher/login item, retains pairing", flush=True)
     finally:
         try:
-            control("quit")
-        except OSError:
+            control(config.parent, "quit")
+        except (OSError, ValueError):
             pass
         if process.poll() is None:
             process.terminate()

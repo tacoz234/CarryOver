@@ -26,8 +26,10 @@ On the Mac that holds the release key:
 2. Run:
 
    ```sh
-   desktop/scripts/publish-release.sh "What changed"
+   desktop/scripts/publish-release.sh --linux DIR "What changed"
    ```
+
+   `DIR` holds the Linux files built by `desktop/scripts/package-linux.sh` on Linux: `Carryover-Linux-x86_64.tar.gz`, `Carryover-Linux-SHA256SUMS.txt`, `Carryover-Linux-Source.tar.gz` and `copyblip-linux-x86_64`. They're attached to the release but kept out of the signed manifest, since Linux updates are manual.
 
 This builds the Mac and Windows programs and their installers (`Carryover-Setup.exe` and `Carryover-Mac.dmg`), writes and signs `manifest.json`, and publishes them as a release on [tacoz234/CarryOver](https://github.com/tacoz234/CarryOver/releases). Releases before 0.3.2 updated from the old `tacoz234/copyblip-releases` repo.
 

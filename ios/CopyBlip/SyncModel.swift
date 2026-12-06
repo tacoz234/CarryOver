@@ -7,6 +7,12 @@ import os
 
 private let log = Logger(subsystem: "com.coledeterman.CopyBlip", category: "sync")
 
+/// The name of the device this app is running on, for user-facing copy.
+@MainActor
+enum DeviceKind {
+    static var name: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
+}
+
 @MainActor
 @Observable
 final class SyncModel {
@@ -27,12 +33,12 @@ final class SyncModel {
     /// A device this iPhone has synced with, for the device grid.
     struct Device: Codable, Hashable, Identifiable {
         /// As the device reports it, such as coles-Mac-Mini.local.
-        let name: String
+        var name: String
         var lastSeen: Date
         /// Its device ID, which computers need to add it to their lists.
         /// Missing from lists saved by older versions until it's seen again.
         var device: String?
-        var id: String { name }
+        var id: String { device ?? name }
     }
 
     /// A clip this iPhone sent or received, for the Recent list.
@@ -78,7 +84,10 @@ final class SyncModel {
         return folder
     }()
     private static var historyIndex: URL { historyFolder.appending(path: "history.json") }
-    private static func imageFile(_ id: String) -> URL { historyFolder.appending(path: "\(id).png") }
+    private static func imageFile(_ id: String) -> URL? {
+        guard isValidClipID(id) else { return nil }
+        return historyFolder.appending(path: "\(id).png")
+    }
     /// Decoded once, since full-size images can be several megabytes.
     @ObservationIgnored private var thumbnails: [String: UIImage] = [:]
     private var running: Task<Void, Never>?
@@ -112,7 +121,8 @@ final class SyncModel {
         devices = defaults.data(forKey: "devices")
             .flatMap { try? JSONDecoder().decode([Device].self, from: $0) } ?? []
         history = (try? Data(contentsOf: Self.historyIndex))
-            .flatMap { try? JSONDecoder().decode([HistoryItem].self, from: $0) } ?? []
+            .flatMap { try? JSONDecoder().decode([HistoryItem].self, from: $0) }?
+            .filter { isValidClipID($0.id) } ?? []
         #if DEBUG
         // Lets scripts pair a simulator without typing the code.
         if let code = ProcessInfo.processInfo.environment["COPYBLIP_PAIRING_CODE"] {
@@ -196,7 +206,10 @@ final class SyncModel {
     }
 
     private func join(_ key: GroupKey, remembered: [Address] = []) -> Bool {
-        guard Keychain.save(key.bytes) else { return false }
+        guard Keychain.save(key.bytes) else {
+            status = .failed("Couldn't securely save your group on this \(DeviceKind.name). Try again.")
+            return false
+        }
         group = key
         if needsOnboarding { defaults.set(true, forKey: "onboardingPending") }
         lastClipID = nil
@@ -291,26 +304,33 @@ final class SyncModel {
         devices.remove(atOffsets: offsets)
     }
 
-    private func record(_ direction: HistoryItem.Direction, _ content: Content, id: String, peers: [String]) {
+    private func record(_ direction: HistoryItem.Direction, _ content: Content, id: String, peers: [(device: String?, name: String)], peerNames: [String]? = nil) {
         let now = Date()
-        for name in peers {
-            let id = devices.first { $0.name == name }?.device
-            devices.removeAll { $0.name == name }
-            devices.insert(Device(name: name, lastSeen: now, device: id), at: 0)
+        for peer in peers {
+            if let index = Self.matchingIndex(in: devices, device: peer.device, name: peer.name) {
+                let resolvedID = peer.device ?? devices[index].device
+                devices.remove(at: index)
+                devices.insert(Device(name: peer.name, lastSeen: now, device: resolvedID), at: 0)
+            } else {
+                devices.insert(Device(name: peer.name, lastSeen: now, device: peer.device), at: 0)
+            }
         }
+        let names = peerNames ?? peers.map(\.name)
         var text: String?
         switch content {
         case let .text(value): text = value
-        case let .image(png): try? png.write(to: Self.imageFile(id), options: .atomic)
+        case let .image(png):
+            guard let file = Self.imageFile(id) else { return }
+            try? png.write(to: file, options: .atomic)
         }
         var items = history.filter { $0.id != id }
-        items.insert(HistoryItem(id: id, date: now, direction: direction, peers: peers, text: text), at: 0)
+        items.insert(HistoryItem(id: id, date: now, direction: direction, peers: names, text: text), at: 0)
         for old in items.dropFirst(Self.historyLimit) { removeFiles(of: old) }
         history = Array(items.prefix(Self.historyLimit))
     }
 
     private func removeFiles(of item: HistoryItem) {
-        try? FileManager.default.removeItem(at: Self.imageFile(item.id))
+        if let file = Self.imageFile(item.id) { try? FileManager.default.removeItem(at: file) }
         thumbnails[item.id] = nil
     }
 
@@ -330,7 +350,8 @@ final class SyncModel {
         if let cached = thumbnails[item.id] { return cached }
         // Loaded through Data: `path()` percent-encodes the space in
         // "Application Support", so the file would never be found.
-        guard let png = try? Data(contentsOf: Self.imageFile(item.id)), let image = UIImage(data: png) else { return nil }
+        guard let file = Self.imageFile(item.id), let png = try? Data(contentsOf: file),
+              let image = UIImage(data: png) else { return nil }
         let scale = min(1, 600 / max(image.size.width, image.size.height, 1))
         let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
         let thumbnail = image.preparingThumbnail(of: size) ?? image
@@ -344,7 +365,7 @@ final class SyncModel {
         let board = UIPasteboard.general
         if let text = item.text {
             board.string = text
-        } else if let png = try? Data(contentsOf: Self.imageFile(item.id)) {
+        } else if let file = Self.imageFile(item.id), let png = try? Data(contentsOf: file) {
             board.setItems([[UTType.png.identifier: png]])
         } else {
             return
@@ -422,7 +443,12 @@ final class SyncModel {
             self.remember(addresses)
             self.saw(sent.seen)
             self.lastClipID = sent.id
-            self.record(.sent, content, id: sent.id, peers: sent.to)
+            let peers: [(device: String?, name: String)] = if !sent.seen.reachedDevices.isEmpty {
+                sent.seen.reachedDevices.map { (device: $0.key, name: $0.value) }
+            } else {
+                sent.to.map { (device: sent.seen.reachedIDs[$0], name: $0) }
+            }
+            self.record(.sent, content, id: sent.id, peers: peers, peerNames: sent.to)
             return .sent(Self.preview(content), to: sent.to)
         }
     }
@@ -479,7 +505,7 @@ final class SyncModel {
             self.lastClipID = received.id
             self.handledChangeCount = board.changeCount
             self.markAppWrite()
-            self.record(.received, received.content, id: received.id, peers: [received.from])
+            self.record(.received, received.content, id: received.id, peers: [(device: received.fromDevice, name: received.from)])
             return .received(Self.preview(received.content), from: received.from)
         }
     }
@@ -496,22 +522,47 @@ final class SyncModel {
         }
     }
 
+    /// Matches by device ID when both sides have one, falling back to name
+    /// for legacy entries that lack an ID.
+    private static func matchingIndex(in devices: [Device], device: String?, name: String) -> Int? {
+        if let device, let exact = devices.firstIndex(where: { $0.device == device }) {
+            return exact
+        }
+        return devices.firstIndex { existing in
+            (existing.device == nil || device == nil) && existing.name == name
+        }
+    }
+
     /// Updates who's online, and adds devices the computers know about that
     /// this iPhone hasn't synced with yet.
     private func saw(_ seen: Seen) {
         localConnectionVerified = !seen.reached.isEmpty
         let others = seen.devices.filter { $0.device != device }
-        online = Set(seen.reached + others.filter(\.connected).map(\.name))
+        let reachedPeers: [(device: String?, name: String)] = if !seen.reachedDevices.isEmpty {
+            seen.reachedDevices.map { (device: $0.key, name: $0.value) }
+        } else {
+            seen.reached.map { (device: seen.reachedIDs[$0], name: $0) }
+        }
+        let reachedOnline = seen.reachedDevices.isEmpty
+            ? seen.reached.map { seen.reachedIDs[$0] ?? $0 }
+            : Array(seen.reachedDevices.keys)
+        online = Set(reachedOnline + others.filter(\.connected).map(\.device))
         let now = Date()
         var merged = devices
-        for name in seen.reached {
-            let id = seen.reachedIDs[name] ?? merged.first { $0.name == name }?.device
-            merged.removeAll { $0.name == name }
-            merged.append(Device(name: name, lastSeen: now, device: id))
+        for peer in reachedPeers {
+            if let index = Self.matchingIndex(in: merged, device: peer.device, name: peer.name) {
+                let resolvedID = peer.device ?? merged[index].device
+                merged[index] = Device(name: peer.name, lastSeen: now, device: resolvedID)
+            } else {
+                merged.append(Device(name: peer.name, lastSeen: now, device: peer.device))
+            }
         }
         for report in others {
             let lastSeen = report.connected ? now : report.lastSeen
-            if let index = merged.firstIndex(where: { $0.name == report.name }) {
+            if let index = Self.matchingIndex(in: merged, device: report.device, name: report.name) {
+                if lastSeen >= merged[index].lastSeen {
+                    merged[index].name = report.name
+                }
                 merged[index].lastSeen = max(merged[index].lastSeen, lastSeen)
                 merged[index].device = merged[index].device ?? report.device
             } else {
@@ -541,7 +592,7 @@ final class SyncModel {
                 status = .failed("Couldn't connect to your computer. Make sure Carryover is running on it.")
             } catch SyncError.wrongCode {
                 online = []
-                status = .failed("Your computer rejected this phone. Leave the group and join again with the current pairing code.")
+                status = .failed("Your computer rejected this \(DeviceKind.name). Leave the group and join again with the current pairing code.")
             } catch SyncError.tooLarge {
                 status = .failed("That's too big to share. The limits are 1 MB of text or a 16 MB image.")
             } catch {

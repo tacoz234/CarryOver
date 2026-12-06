@@ -4,7 +4,14 @@
 # Also attaches what people download to install: Carryover-Setup.exe and
 # Carryover-Mac.dmg.
 #
-#   scripts/publish-release.sh "What changed"
+# Publishing also requires the Linux artifacts from desktop/scripts/package-linux.sh
+# (built on Linux or in a container), in the folder given by --linux DIR or
+# COPYBLIP_LINUX_DIR: Carryover-Linux-x86_64.tar.gz, Carryover-Linux-SHA256SUMS.txt,
+# Carryover-Linux-Source.tar.gz and copyblip-linux-x86_64. They are attached as
+# plain assets only. The Linux program is kept out of the signed manifest, since
+# Linux installs can't relaunch after an update yet; Linux users update manually.
+#
+#   scripts/publish-release.sh --linux DIR "What changed"
 #   scripts/publish-release.sh --stage DIR "What changed"   # build and sign only
 #
 # Bump `version` in Cargo.toml first: copies only update to newer versions.
@@ -14,13 +21,28 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 key=${COPYBLIP_RELEASE_KEY:-"$HOME/.config/copyblip/release-signing-key"}
 # Space-separated, to publish to more than one repo.
 repos=${COPYBLIP_RELEASE_REPO:-tacoz234/CarryOver}
+linux=${COPYBLIP_LINUX_DIR:-}
 stage_only=
-if [ "${1:-}" = "--stage" ]; then
-  stage=$2
-  stage_only=1
-  shift 2
-fi
+while [ $# -gt 0 ]; do
+  case $1 in
+    --stage) stage=$2; stage_only=1; shift 2 ;;
+    --linux) linux=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
 notes=${1:-}
+linux_assets="Carryover-Linux-x86_64.tar.gz Carryover-Linux-SHA256SUMS.txt Carryover-Linux-Source.tar.gz copyblip-linux-x86_64"
+if [ -z "$stage_only" ] && [ -z "$linux" ]; then
+  echo "Publishing needs the Linux artifacts: pass --linux DIR (see the header)." >&2
+  exit 1
+fi
+if [ -n "$linux" ]; then
+  [ -d "$linux" ] || { echo "No such folder: $linux" >&2; exit 1; }
+  linux=$(cd "$linux" && pwd)
+  for asset in $linux_assets; do
+    [ -f "$linux/$asset" ] || { echo "Missing $linux/$asset" >&2; exit 1; }
+  done
+fi
 cd "$root"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 
@@ -50,6 +72,7 @@ if [ -n "$stage_only" ]; then
 fi
 for repo in $repos; do
   gh release create "v$version" --repo "$repo" --title "Carryover $version" --notes "${notes:-Carryover $version}" \
-    "$stage/Carryover-Setup.exe" "$stage/Carryover-Mac.dmg" "$stage"/copyblip-* "$stage/manifest.json" "$stage/manifest.json.sig"
+    "$stage/Carryover-Setup.exe" "$stage/Carryover-Mac.dmg" "$stage"/copyblip-* "$stage/manifest.json" "$stage/manifest.json.sig" \
+    "$linux/Carryover-Linux-x86_64.tar.gz" "$linux/Carryover-Linux-SHA256SUMS.txt" "$linux/Carryover-Linux-Source.tar.gz" "$linux/copyblip-linux-x86_64"
 done
 echo "Published Carryover $version. Installed copies pick it up within 6 hours, or at their next start."

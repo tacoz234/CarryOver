@@ -53,7 +53,7 @@ struct Items {
 
 /// Runs the menu and window on the main thread until Quit. Sync keeps
 /// running on other threads.
-pub fn run(app: Arc<App>, open_window: bool) -> ! {
+pub fn run(app: Arc<App>, dir: &std::path::Path, open_window: bool) -> ! {
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
@@ -67,11 +67,15 @@ pub fn run(app: Arc<App>, open_window: bool) -> ! {
     event_loop.set_device_event_filter(tao::event_loop::DeviceEventFilter::Always);
     let proxy = event_loop.create_proxy();
     let control_proxy = proxy.clone();
-    if let Err(error) = crate::control::listen(move |command| {
+    let mut control = match crate::control::listen(dir, move |command| {
         let _ = control_proxy.send_event(UserEvent::Control(command));
     }) {
-        eprintln!("couldn't listen for other launches: {error:#}");
-    }
+        Ok(guard) => Some(guard),
+        Err(error) => {
+            eprintln!("couldn't listen for other launches: {error:#}");
+            None
+        }
+    };
     crate::install::note_version();
 
     #[cfg(not(target_os = "linux"))]
@@ -390,11 +394,17 @@ pub fn run(app: Arc<App>, open_window: bool) -> ! {
                     eprintln!("restarting into Carryover {version}");
                     exit = Some(code);
                 }
-                Err(error) => eprintln!("couldn't restart after updating: {error:#}"),
+                Err(error) => {
+                    eprintln!("couldn't restart after updating: {error:#}");
+                    app.updater.fail(format!(
+                        "Updated to {version}, but couldn't restart automatically."
+                    ));
+                }
             }
         }
 
         if let Some(code) = exit {
+            drop(control.take());
             // Dropping the icon removes it right away on Windows, rather than
             // when the mouse next passes over it.
             window = None;

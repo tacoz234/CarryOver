@@ -95,8 +95,8 @@ impl App {
             }
             Request::Forget { device } => self.hub.forget(&device),
             Request::CopyClip { id } => self.hub.copy_again(&id)?,
-            Request::DeleteClip { id } => self.hub.history.lock().unwrap().remove(&id),
-            Request::ClearHistory => self.hub.history.lock().unwrap().clear(),
+            Request::DeleteClip { id } => self.hub.forget_clip(&id),
+            Request::ClearHistory => self.hub.clear_history(),
             Request::LeaveGroup => self.leave()?,
             Request::OpenLog => open(&self.log)?,
             Request::CheckUpdate => self.updater.check_now(),
@@ -110,7 +110,7 @@ impl App {
     /// login, since there's nothing to sync. Then opens setup, so it can join
     /// a group again. The caller quits.
     pub fn leave(&self) -> Result<()> {
-        self.hub.history.lock().unwrap().clear();
+        self.hub.clear_history();
         self.hub.leave();
         autostart::set_enabled(false)?;
         self.login.store(false, Ordering::Relaxed);

@@ -66,26 +66,39 @@ fn same_file(a: &Path, b: &Path) -> bool {
     normalize(a) == normalize(b)
 }
 
-/// Asks a running copy to quit, and waits for it to let go of its port.
-pub fn stop_running() {
-    if !control::send(Command::Quit) {
+/// Asks the running copy for `dir` to quit, and waits for it to let go of its port.
+pub fn stop_running_in(dir: &Path) {
+    if !control::send(dir, Command::Quit) {
         return;
     }
     let deadline = Instant::now() + Duration::from_secs(8);
-    while control::is_running() && Instant::now() < deadline {
+    while control::is_running(dir) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
     }
     // The process can outlive its listener by a moment.
     std::thread::sleep(Duration::from_millis(500));
 }
 
+/// Asks a running copy to quit, and waits for it to let go of its port.
+pub fn stop_running() {
+    if let Ok(dir) = crate::config::default_dir() {
+        stop_running_in(&dir);
+    }
+}
+
 /// Copies this program into place, replacing a running copy, and returns
 /// where it went.
 pub fn install() -> Result<PathBuf> {
-    stop_running();
+    install_in(&crate::config::default_dir()?)
+}
+
+/// Copies this program into place, replacing any running copy for `dir`, and
+/// returns where it went.
+pub fn install_in(dir: &Path) -> Result<PathBuf> {
+    stop_running_in(dir);
     let target = program()?;
     #[cfg(target_os = "linux")]
-    crate::linux_install::install_from(&std::env::current_exe()?)?;
+    crate::linux_install::install_from_in(&std::env::current_exe()?, dir)?;
     #[cfg(windows)]
     {
         let current = std::env::current_exe()?;
@@ -348,9 +361,32 @@ pub fn in_applications() -> bool {
 /// Copies the app into Applications and opens the copy. The caller exits.
 #[cfg(target_os = "macos")]
 pub fn move_to_applications() -> Result<()> {
+    move_to_applications_in(&crate::config::default_dir()?)
+}
+
+/// /Applications/Carryover.app when this user can write there, otherwise
+/// ~/Applications/Carryover.app, which non-admin users can always write.
+#[cfg(target_os = "macos")]
+fn applications_target() -> Result<PathBuf> {
+    let system = PathBuf::from("/Applications");
+    let probe = system.join(format!(".carryover-write-test-{}", std::process::id()));
+    if std::fs::create_dir(&probe).is_ok() {
+        let _ = std::fs::remove_dir(&probe);
+        return Ok(system.join("Carryover.app"));
+    }
+    let home = std::env::var_os("HOME").context("couldn't find your home folder")?;
+    let user = PathBuf::from(home).join("Applications");
+    std::fs::create_dir_all(&user).context("couldn't create ~/Applications")?;
+    Ok(user.join("Carryover.app"))
+}
+
+/// Copies the app into Applications, stopping any copy for `dir`, and opens
+/// the copy. The caller exits.
+#[cfg(target_os = "macos")]
+pub fn move_to_applications_in(dir: &Path) -> Result<()> {
     let bundle = bundle().context("Carryover isn't running from an app")?;
-    let target = PathBuf::from("/Applications/Carryover.app");
-    stop_running();
+    let target = applications_target()?;
+    stop_running_in(dir);
     if target.exists() {
         std::fs::remove_dir_all(&target)
             .context("couldn't replace the Carryover already in Applications")?;
@@ -380,7 +416,14 @@ pub fn move_to_applications() -> Result<()> {
 /// Keeps the group in %APPDATA%\CopyBlip, so reinstalling rejoins it.
 #[cfg(windows)]
 pub fn uninstall() -> Result<()> {
-    stop_running();
+    uninstall_in(&crate::config::default_dir()?)
+}
+
+#[cfg(windows)]
+pub fn uninstall_in(dir: &Path) -> Result<()> {
+    let folder = program()?.parent().context("no install folder")?.to_owned();
+    validate_cmd_folder(&folder)?;
+    stop_running_in(dir);
     kill_others();
     autostart::set_enabled_for(&program()?, false)?;
     let _ = std::fs::remove_file(shortcut_path()?);
@@ -388,7 +431,6 @@ pub fn uninstall() -> Result<()> {
     // This program can't delete itself while running, so a short-lived
     // command does it once this exits.
     use std::os::windows::process::CommandExt;
-    let folder = program()?.parent().context("no install folder")?.to_owned();
     // It retries for up to 30 seconds, since this stays open while its
     // message shows. Raw, since cmd.exe doesn't read the escaping Rust gives
     // arguments.
@@ -399,6 +441,29 @@ pub fn uninstall() -> Result<()> {
         ))
         .spawn()?;
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn validate_cmd_folder(folder: &Path) -> Result<()> {
+    let folder = folder.to_string_lossy();
+    anyhow::ensure!(
+        !folder.chars().any(|c| c == '"' || c == '%' || c.is_control()),
+        "install folder contains characters unsafe for cmd.exe"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_folder_validation_rejects_unsafe_characters() {
+        assert!(validate_cmd_folder(Path::new(r"C:\Carryover")).is_ok());
+        for folder in [r"C:\Carry%over", "C:\\Carry\"over", "C:\\Carry\nover"] {
+            assert!(validate_cmd_folder(Path::new(folder)).is_err(), "{folder:?}");
+        }
+    }
 }
 
 /// Starts a Linux desktop process with its output in the config folder.

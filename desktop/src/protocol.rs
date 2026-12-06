@@ -15,11 +15,20 @@ pub const MAX_IMAGE: usize = 16 * 1024 * 1024;
 /// Leaves room for MAX_IMAGE in base64, and MAX_TEXT after JSON escaping,
 /// which can grow text up to sixfold.
 const MAX_FRAME: usize = 24 * 1024 * 1024;
+/// Limit for the first frame, the peer's `hello`, which arrives before the
+/// peer has proven it holds the group key. A hello carries a device list,
+/// roughly 150 bytes per device, so this fits well over 1000 devices while
+/// keeping what an unauthenticated peer can make us allocate small.
+pub const MAX_HELLO_FRAME: usize = 256 * 1024;
 const MAGIC: &[u8; 5] = b"CBLP\x01";
 const NONCE_LEN: usize = 32;
 const TAG_LEN: usize = 16;
 
 pub type GroupKey = [u8; GROUP_KEY_LEN];
+
+pub(crate) fn is_valid_clip_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -126,11 +135,17 @@ impl Sealer {
 
 impl Opener {
     pub fn recv<R: Read>(&mut self, reader: &mut R) -> Result<Message> {
+        self.recv_limited(reader, MAX_FRAME)
+    }
+
+    /// Like `recv`, but rejects frames longer than `max` before allocating
+    /// room for them. Used for the unauthenticated first frame.
+    pub fn recv_limited<R: Read>(&mut self, reader: &mut R, max: usize) -> Result<Message> {
         let mut len = [0u8; 4];
         reader.read_exact(&mut len)?;
         let len = u32::from_be_bytes(len) as usize;
         ensure!(
-            (TAG_LEN..=MAX_FRAME).contains(&len),
+            (TAG_LEN..=max.min(MAX_FRAME)).contains(&len),
             "bad frame length {len}"
         );
         let mut sealed = vec![0u8; len];
@@ -237,6 +252,67 @@ mod tests {
             id: "1".into(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn oversized_hello_length_is_rejected_before_reading_the_body() {
+        let key = [5; 32];
+        let mut opener = Opener {
+            cipher: cipher(&key).unwrap(),
+            counter: 0,
+        };
+        // Only the length header is present: had the frame been accepted,
+        // reading its body would fail with an unexpected EOF instead.
+        for len in [MAX_HELLO_FRAME + 1, MAX_FRAME, u32::MAX as usize] {
+            let header = (len as u32).to_be_bytes();
+            let error = opener
+                .recv_limited(&mut &header[..], MAX_HELLO_FRAME)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("bad frame length"),
+                "{len}: {error:#}"
+            );
+        }
+        // A large frame is still fine after the hello.
+        let header = (MAX_HELLO_FRAME as u32 + 1).to_be_bytes();
+        let error = opener.recv(&mut &header[..]).unwrap_err();
+        assert!(
+            error.downcast_ref::<std::io::Error>().is_some(),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn hello_with_many_devices_fits_the_first_frame() {
+        let devices = (0..1000)
+            .map(|i| Presence {
+                device: format!("{:036}", i),
+                name: "N".repeat(64),
+                connected: false,
+                last_seen: 1_800_000_000,
+            })
+            .collect();
+        let hello = Message::Hello {
+            device: "0".repeat(36),
+            name: "N".repeat(64),
+            devices,
+        };
+        let mut frame = Vec::new();
+        let mut sealer = Sealer {
+            cipher: cipher(&[6; 32]).unwrap(),
+            counter: 0,
+        };
+        sealer.send(&mut frame, &hello).unwrap();
+        let mut opener = Opener {
+            cipher: cipher(&[6; 32]).unwrap(),
+            counter: 0,
+        };
+        assert_eq!(
+            opener
+                .recv_limited(&mut &frame[..], MAX_HELLO_FRAME)
+                .unwrap(),
+            hello
+        );
     }
 
     #[test]

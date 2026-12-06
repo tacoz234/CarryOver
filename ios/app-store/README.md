@@ -1,6 +1,26 @@
 # iPhone and iPad distribution
 
-The app is version **0.4.0 (3)**, bundle ID `com.coledeterman.CopyBlip`, team `A6GZ8F6PF5`. The intended release is **free**, with **manual release after approval**. Do not submit for App Review as part of build or metadata preparation.
+The app is version **0.4.0 (4)**, bundle ID `com.coledeterman.CopyBlip`, team `A6GZ8F6PF5`. The intended release is **free**, with **manual release after approval**. Do not submit for App Review as part of build or metadata preparation.
+
+## Submitting 0.4.0 (4)
+
+Build 3 is uploaded but must not ship: it writes image clips to paths chosen by the sending device, and lets an unpaired device on the network make it allocate 24 MiB. Build 4 carries the fixes from the December 2026 security pass, along with the desktop's 0.4.1. It builds for iPhone and iPad simulators with no warnings, and `swift test` passes, including `ios/scripts/interop.sh` against two 0.4.1 desktop agents.
+
+In order:
+
+1. **Test on hardware.** Simulators can't check the camera or the paste prompt. On a real iPhone and iPad, scan an invite QR code, copy in another app and open Carryover, and use Get Latest with Carryover beside another app in Split View.
+2. **Desktop 0.4.1.** Reviewers download the companion from `releases/latest`, so it ships first.
+   - Build the Linux files on Linux with `desktop/scripts/package-linux.sh`.
+   - Install MinGW: `brew install mingw-w64`.
+   - On a Windows PC, check that the main window and tray panel respond to clicks. The webviews now accept messages only from their own `about:blank` page.
+   - Publish with `desktop/scripts/publish-release.sh --linux DIR "…"`.
+   - Optional but recommended: sign the Mac app with a Developer ID and notarize it. Then remove the "Open Anyway" paragraph from `review-notes.txt`.
+3. **TestFlight.**
+   - Upload with `ios/scripts/prepare-app-store.sh --upload`.
+   - In App Store Connect, wait until build 4 has processed, then select it for version 0.4.0 in place of build 3.
+   - Run the smoke test under "Before review" on an iPhone and an iPad.
+   - Check that a phone running build 4 syncs with a computer running 0.4.0 and one running 0.4.1.
+4. **Account steps.** Publish the "Data Not Collected" privacy label, add a review contact, finish the age rating, and accept any agreements. Then submit.
 
 ## App Store Connect preparation status
 

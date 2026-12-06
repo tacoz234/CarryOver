@@ -5,12 +5,13 @@
 //! otherwise, as in tests.
 use crate::clipboard::Content;
 use crate::hub::unix_now;
+use crate::protocol::is_valid_clip_id;
 use anyhow::{Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const LIMIT: usize = 20;
 /// Longest text shown on a card. The full text is copied.
@@ -53,10 +54,11 @@ pub struct History {
 impl History {
     /// Loads a saved history from `dir`, and keeps saving there.
     pub fn open(dir: PathBuf) -> Self {
-        let entries = std::fs::read(dir.join("history.json"))
+        let mut entries: VecDeque<Entry> = std::fs::read(dir.join("history.json"))
             .ok()
             .and_then(|json| serde_json::from_slice(&json).ok())
             .unwrap_or_default();
+        entries.retain(|entry| is_valid_clip_id(&entry.id));
         Self {
             entries,
             dir: Some(dir),
@@ -66,6 +68,9 @@ impl History {
     }
 
     pub fn add(&mut self, direction: Direction, from: Option<String>, id: &str, content: &Content) {
+        if !is_valid_clip_id(id) {
+            return;
+        }
         let text = match content {
             Content::Text(text) => Some(text.clone()),
             Content::Image(png) => {
@@ -95,8 +100,9 @@ impl History {
     fn save_image(&mut self, id: &str, png: &[u8]) -> Result<()> {
         match &self.dir {
             Some(dir) => {
+                let path = image_path(dir, id).context("invalid clip ID")?;
                 private_dir(dir)?;
-                std::fs::write(dir.join(format!("{id}.png")), png)?;
+                crate::config::write_private(&path, png)?;
             }
             None => {
                 self.images.insert(id.to_owned(), png.to_vec());
@@ -108,8 +114,8 @@ impl History {
     fn forget_image(&mut self, id: &str) {
         self.images.remove(id);
         self.thumbnails.remove(id);
-        if let Some(dir) = &self.dir {
-            let _ = std::fs::remove_file(dir.join(format!("{id}.png")));
+        if let Some(path) = self.dir.as_ref().and_then(|dir| image_path(dir, id)) {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -130,7 +136,7 @@ impl History {
 
     fn image(&self, id: &str) -> Option<Vec<u8>> {
         match &self.dir {
-            Some(dir) => std::fs::read(dir.join(format!("{id}.png"))).ok(),
+            Some(dir) => std::fs::read(image_path(dir, id)?).ok(),
             None => self.images.get(id).cloned(),
         }
     }
@@ -155,7 +161,7 @@ impl History {
         if let Some(dir) = &self.dir {
             let result = private_dir(dir)
                 .and_then(|()| Ok(serde_json::to_vec(&self.entries)?))
-                .and_then(|json| Ok(std::fs::write(dir.join("history.json"), json)?));
+                .and_then(|json| crate::config::write_private(&dir.join("history.json"), &json));
             if let Err(error) = result {
                 eprintln!("couldn't save the history: {error:#}");
             }
@@ -203,6 +209,10 @@ impl History {
         self.thumbnails.insert(id.to_owned(), made.clone());
         Some(made)
     }
+}
+
+fn image_path(dir: &Path, id: &str) -> Option<PathBuf> {
+    is_valid_clip_id(id).then(|| dir.join(format!("{id}.png")))
 }
 
 /// Clips can be anything copied, so only this user may read them. On
@@ -262,6 +272,38 @@ mod tests {
     }
 
     #[test]
+    fn invalid_ids_cannot_access_images_or_survive_a_reload() {
+        let root = std::env::temp_dir().join(format!("copyblip-history-{}", rand::random::<u64>()));
+        let dir = root.join("history");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = root.join("outside.png");
+        std::fs::write(&outside, b"original").unwrap();
+        let absolute = root.join("outside");
+        let ids = ["../outside", absolute.to_str().unwrap()];
+        let mut index = vec![json!({"id": "f", "at": 0, "direction": "sent", "text": "keep"})];
+        for id in ids {
+            index.push(json!({"id": id, "at": 0, "direction": "received"}));
+        }
+        std::fs::write(
+            dir.join("history.json"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+
+        let mut history = History::open(dir);
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(history.content("f").unwrap(), Content::Text("keep".into()));
+        for id in ids {
+            assert!(history.save_image(id, b"replacement").is_err());
+            assert!(history.image(id).is_none());
+            history.forget_image(id);
+        }
+        history.clear();
+        assert_eq!(std::fs::read(outside).unwrap(), b"original");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn images_get_thumbnails_and_copy_back_in_full() {
         let dir = std::env::temp_dir().join(format!("copyblip-history-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -270,7 +312,7 @@ mod tests {
         history.add(
             Direction::Received,
             Some("PC".into()),
-            "img",
+            "abc",
             &Content::Image(big.clone()),
         );
         let items = history.to_json();
@@ -281,13 +323,13 @@ mod tests {
                 .starts_with("data:image/png;base64,")
         );
         assert_eq!(items[0]["from"], "PC");
-        assert_eq!(history.content("img").unwrap(), Content::Image(big));
+        assert_eq!(history.content("abc").unwrap(), Content::Image(big));
 
         // Survives a restart.
         let mut reopened = History::open(dir.clone());
         assert_eq!(reopened.to_json().as_array().unwrap().len(), 1);
         reopened.clear();
-        assert!(!dir.join("img.png").exists());
+        assert!(!dir.join("abc.png").exists());
         assert!(
             History::open(dir.clone())
                 .to_json()

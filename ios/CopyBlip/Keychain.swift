@@ -10,10 +10,14 @@ enum Keychain {
     ] }
 
     static func save(_ data: Data) -> Bool {
-        delete()
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
         var item = query
-        item[kSecValueData as String] = data
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        for (key, value) in attributes { item[key] = value }
         return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
 

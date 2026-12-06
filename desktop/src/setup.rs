@@ -16,7 +16,7 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::WindowBuilder;
-use wry::{WebView, WebViewBuilder};
+use wry::WebView;
 
 const PAGE: &str = include_str!("setup.html");
 const ICON: &[u8] = include_bytes!("../../assets/icon-rounded.png");
@@ -82,12 +82,10 @@ pub fn run(plan: Plan) -> ! {
         Err(error) => fail(&format!("Carryover couldn't open its window: {error}")),
     };
     let ipc = proxy.clone();
-    let builder = WebViewBuilder::new()
-        .with_html(PAGE)
-        .with_devtools(cfg!(debug_assertions))
-        .with_ipc_handler(move |request| {
-            let _ = ipc.send_event(UserEvent::Request(request.into_body()));
-        });
+    let builder = crate::window::app_webview(PAGE, move |body| {
+        let _ = ipc.send_event(UserEvent::Request(body));
+    })
+    .with_devtools(cfg!(debug_assertions));
     let webview = crate::window::build_webview(builder, &window);
     let webview = match webview {
         Ok(webview) => webview,
@@ -110,13 +108,16 @@ pub fn run(plan: Plan) -> ! {
                         let _ = proxy.send_event(UserEvent::Finished(result));
                     });
                 }
-                Ok(Request::MoveToApplications) => move_to_applications(proxy.clone()),
+                Ok(Request::MoveToApplications) => {
+                    move_to_applications(proxy.clone(), plan.dir.clone())
+                }
                 Ok(Request::Open) => {
                     window.set_visible(false);
-                    std::thread::spawn(|| {
+                    let dir = plan.dir.clone();
+                    std::thread::spawn(move || {
                         // The new copy may still be starting.
                         let deadline = Instant::now() + Duration::from_secs(10);
-                        while !control::send(Command::Open) && Instant::now() < deadline {
+                        while !control::send(&dir, Command::Open) && Instant::now() < deadline {
                             std::thread::sleep(Duration::from_millis(300));
                         }
                         std::process::exit(0);
@@ -183,11 +184,11 @@ fn finish(
     let program = if install {
         #[cfg(target_os = "linux")]
         {
-            install::stop_running();
+            install::stop_running_in(&dir);
             crate::linux_install::install_from_in(&std::env::current_exe()?, &dir)?
         }
         #[cfg(not(target_os = "linux"))]
-        install::install()?
+        install::install_in(&dir)?
     } else {
         install::program()?
     };
@@ -211,8 +212,8 @@ fn finish(
 }
 
 #[cfg(target_os = "macos")]
-fn move_to_applications(proxy: EventLoopProxy<UserEvent>) {
-    std::thread::spawn(move || match install::move_to_applications() {
+fn move_to_applications(proxy: EventLoopProxy<UserEvent>, dir: PathBuf) {
+    std::thread::spawn(move || match install::move_to_applications_in(&dir) {
         Ok(()) => std::process::exit(0),
         Err(error) => {
             let _ = proxy.send_event(UserEvent::Failed(format!("{error:#}")));
@@ -221,7 +222,7 @@ fn move_to_applications(proxy: EventLoopProxy<UserEvent>) {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn move_to_applications(_proxy: EventLoopProxy<UserEvent>) {}
+fn move_to_applications(_proxy: EventLoopProxy<UserEvent>, _dir: PathBuf) {}
 
 /// Calls a function on the page with one JSON argument.
 fn call(webview: &WebView, function: &str, argument: &Value) {

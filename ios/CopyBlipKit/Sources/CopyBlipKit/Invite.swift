@@ -22,3 +22,10 @@ public struct Invite: Sendable, Equatable {
             .compactMap { $0.value.flatMap(Address.init(inviteEndpoint:)) }.prefix(16))
     }
 }
+
+/// Invite links carry the group key, so they're never synced or kept in
+/// Recent. Matches `is_invite_link` in desktop/src/hub.rs.
+public func isInviteLink(_ text: String) -> Bool {
+    let text = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return text.hasPrefix("carryover://join?") || text.hasPrefix("copyblip://join?")
+}

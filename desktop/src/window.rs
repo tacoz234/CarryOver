@@ -55,7 +55,7 @@ impl Window {
                 let _ = proxy.send_event(UserEvent::Request(request.into_body()));
             });
         let webview = build_webview(builder, &window)?;
-        window.set_visible(true);
+        show_focused(&window);
         Ok(Self {
             window,
             webview,
@@ -81,9 +81,8 @@ impl Window {
     }
 
     pub fn focus(&self) {
-        self.window.set_visible(true);
         self.window.set_minimized(false);
-        self.window.set_focus();
+        show_focused(&self.window);
     }
 
     /// Sends a fresh snapshot, if anything changed since the last one.
@@ -183,4 +182,24 @@ pub(crate) fn build_webview<'a>(
     }
     #[cfg(not(target_os = "linux"))]
     builder.build(window)
+}
+
+/// Shows a window and gives it keyboard focus. On Linux, Tao queues the
+/// visibility change, so an immediate `set_focus` would see the still-hidden
+/// GTK widget and do nothing; focus is requested once GTK has mapped it.
+pub(crate) fn show_focused(window: &TaoWindow) {
+    window.set_visible(true);
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::*;
+        use tao::platform::unix::WindowExtUnix;
+        let gtk_window = window.gtk_window().clone();
+        gtk::glib::idle_add_local_once(move || {
+            if gtk_window.is_visible() {
+                gtk_window.present();
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    window.set_focus();
 }

@@ -93,8 +93,7 @@ pub fn run(plan: Plan) -> ! {
         Ok(webview) => webview,
         Err(error) => no_webview(&error.to_string()),
     };
-    window.set_visible(true);
-    window.set_focus();
+    crate::window::show_focused(&window);
 
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;

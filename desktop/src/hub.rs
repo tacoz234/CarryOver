@@ -50,6 +50,21 @@ fn to_message(id: String, content: Content, from: Option<Origin>) -> Message {
     }
 }
 
+fn holds(message: &Message, content: &Content) -> bool {
+    match (message, content) {
+        (Message::Clip { text, .. }, Content::Text(other)) => text == other,
+        (Message::Image { png, .. }, Content::Image(other)) => png == other,
+        _ => false,
+    }
+}
+
+fn origin_of(message: &Message) -> Option<Origin> {
+    match message {
+        Message::Clip { from, .. } | Message::Image { from, .. } => from.clone(),
+        _ => None,
+    }
+}
+
 /// The origin a peer claimed for a clip, if it's well formed. Peers hold the
 /// group key, so this is only a label.
 fn claimed_origin(from: Option<Origin>) -> Option<Origin> {
@@ -663,7 +678,15 @@ impl Hub {
         let digest = content.digest();
         // Versions before 0.4.2 don't say who copied it, so the best guess is
         // the device that sent it here.
-        let origin = claimed_origin(from).or_else(|| {
+        // Content that's already here and was the latest clip keeps its
+        // credit: it's the phone sending back what reached it through
+        // Universal Clipboard, not a new copy.
+        let echoed = state
+            .last_clip
+            .as_ref()
+            .filter(|last| state.last_hash == Some(digest) && holds(last, &content))
+            .and_then(origin_of);
+        let origin = echoed.or_else(|| claimed_origin(from)).or_else(|| {
             state.peers.get(&connection).map(|peer| Origin {
                 device: peer.device.clone(),
                 name: peer.name.clone(),
@@ -713,7 +736,10 @@ impl Hub {
                 let hub = hub.clone();
                 thread::spawn(move || {
                     let peer = stream.peer_addr();
-                    if let Err(error) = hub.run_connection(stream, Role::Responder, Some(slot)) {
+                    let mut established = false;
+                    if let Err(error) =
+                        hub.run_connection(stream, Role::Responder, Some(slot), &mut established)
+                    {
                         eprintln!("connection from {peer:?} ended: {error:#}");
                     }
                 });
@@ -737,11 +763,21 @@ impl Hub {
                     .filter_map(|target| target.to_socket_addrs().ok())
                     .flatten();
                 for address in resolved {
-                    if let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+                    let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) else {
+                        continue;
+                    };
+                    let mut established = false;
+                    if let Err(error) =
+                        hub.run_connection(stream, Role::Initiator, None, &mut established)
+                    {
+                        eprintln!("connection to {address} ended: {error:#}");
+                    }
+                    // Starts over from the first address only after a real
+                    // connection. An address that answers but isn't another
+                    // device in this group, such as this computer itself or
+                    // one in another group, mustn't hide the ones after it.
+                    if established {
                         delay = Duration::from_millis(250);
-                        if let Err(error) = hub.run_connection(stream, Role::Initiator, None) {
-                            eprintln!("connection to {address} ended: {error:#}");
-                        }
                         break;
                     }
                 }
@@ -753,11 +789,13 @@ impl Hub {
 
     /// Runs one connection until it ends. `slot`, held by incoming
     /// connections, is given back once the peer's hello authenticates.
+    /// `established` is set once it's connected to another device in the group.
     fn run_connection(
         &self,
         mut stream: TcpStream,
         role: Role,
         slot: Option<PendingSlot>,
+        established: &mut bool,
     ) -> Result<()> {
         stream.set_nodelay(true)?;
         let mut timed = Deadline {
@@ -807,6 +845,7 @@ impl Hub {
             );
             connection
         };
+        *established = true;
         eprintln!("connected to {name}");
         self.devices.lock().unwrap().saw(&device, &name);
         self.reported(connection, reported);
@@ -1058,7 +1097,7 @@ mod tests {
         (hub, received)
     }
 
-    fn origin_of(message: Result<Message, mpsc::TryRecvError>) -> Option<Origin> {
+    fn sent_origin(message: Result<Message, mpsc::TryRecvError>) -> Option<Origin> {
         match message {
             Ok(Message::Clip { from, .. } | Message::Image { from, .. }) => from,
             other => panic!("expected a clip, got {other:?}"),
@@ -1081,14 +1120,14 @@ mod tests {
             Some(home.clone()),
         );
         hub.send_latest(2);
-        assert_eq!(origin_of(peer.try_recv()), Some(home));
+        assert_eq!(sent_origin(peer.try_recv()), Some(home));
         let history = hub.history.lock().unwrap().to_json().to_string();
         assert!(history.contains("Home Mac"), "{history}");
 
         // An older version doesn't say, so it's B, which sent it here.
         hub.remote_clip(2, "a2".into(), Content::Text("y".into()), None);
         hub.send_latest(2);
-        let b = origin_of(peer.try_recv()).unwrap();
+        let b = sent_origin(peer.try_recv()).unwrap();
         assert_eq!((b.device.as_str(), b.name.as_str()), ("b", "B"));
 
         // A malformed origin is ignored the same way.
@@ -1098,13 +1137,24 @@ mod tests {
         };
         hub.remote_clip(2, "a3".into(), Content::Text("z".into()), Some(bad));
         hub.send_latest(2);
-        assert_eq!(origin_of(peer.try_recv()).unwrap().device, "b");
+        assert_eq!(sent_origin(peer.try_recv()).unwrap().device, "b");
 
         // A local copy names this computer.
         hub.clipboard.write(&Content::Text("mine".into())).unwrap();
         hub.local_change();
-        let mine = origin_of(peer.try_recv()).unwrap();
+        let mine = sent_origin(peer.try_recv()).unwrap();
         assert_eq!((mine.device.as_str(), mine.name.as_str()), ("a", "A"));
+
+        // The phone sends it back with a new ID, as after Universal
+        // Clipboard carried it there. This computer still gets the credit.
+        let phone = Origin {
+            device: "phone".into(),
+            name: "iPhone".into(),
+        };
+        hub.remote_clip(2, "a4".into(), Content::Text("mine".into()), Some(phone));
+        hub.send_latest(2);
+        let echo = sent_origin(peer.try_recv()).unwrap();
+        assert_eq!(echo.device, "a");
     }
 
     #[test]

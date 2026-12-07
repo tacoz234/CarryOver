@@ -1,5 +1,8 @@
 #!/bin/sh
-# Build a Linux archive on Linux. Pass an output folder as the first argument.
+# Builds the Linux release files on Linux, for publish-release.sh --linux:
+# the archive, the raw program, the matching source and their checksums.
+# Pass an output folder as the first argument. Build from a clean checkout of
+# the commit being released: the source archive is taken from HEAD.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -21,4 +24,7 @@ cp "$root/../LICENSE" "$stage/Carryover/LICENSE"
 # Raw program can also be included in a signed release manifest.
 cp target/release/carryover "$output/carryover-linux-$arch"
 tar -czf "$output/Carryover-Linux-$arch.tar.gz" -C "$stage" Carryover
-echo "Created $output/Carryover-Linux-$arch.tar.gz"
+# The matching source, from the commit built, and checksums for the release.
+git -C "$root/.." archive --format=tar.gz --prefix=Carryover-Linux-source/ -o "$output/Carryover-Linux-Source.tar.gz" HEAD
+(cd "$output" && sha256sum "Carryover-Linux-$arch.tar.gz" "carryover-linux-$arch" Carryover-Linux-Source.tar.gz > Carryover-Linux-SHA256SUMS.txt)
+echo "Created the Linux release files in $output"

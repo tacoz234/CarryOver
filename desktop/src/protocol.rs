@@ -69,14 +69,22 @@ pub enum Message {
         id: String,
         text: String,
         /// Versions before 0.4.2 leave it out.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient"
+        )]
         from: Option<Origin>,
     },
     Image {
         id: String,
         #[serde(with = "base64_bytes")]
         png: Vec<u8>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient"
+        )]
         from: Option<Origin>,
     },
     /// Asks for the most recent clip. Phones send this when opened.
@@ -90,6 +98,12 @@ pub enum Message {
     /// ending the connection.
     #[serde(other)]
     Unknown,
+}
+
+/// A malformed origin is treated as missing, so the clip still arrives.
+fn lenient<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Origin>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 mod base64_bytes {
@@ -404,6 +418,21 @@ mod tests {
             r#"{"t":"clip","id":"1","text":"hi","from":{"device":"d","name":"Home Mac"}}"#
         );
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), new);
+
+        // A malformed one is dropped, not the clip.
+        for bad in [r#""from":5"#, r#""from":{"device":"d"}"#, r#""from":null"#] {
+            let json = format!(r#"{{"t":"clip","id":"1","text":"hi",{bad}}}"#);
+            assert_eq!(
+                serde_json::from_str::<Message>(&json).unwrap(),
+                clip("hi"),
+                "{bad}"
+            );
+            let json = format!(r#"{{"t":"image","id":"1","png":"AA==",{bad}}}"#);
+            assert!(matches!(
+                serde_json::from_str::<Message>(&json).unwrap(),
+                Message::Image { from: None, .. }
+            ));
+        }
     }
 
     #[test]

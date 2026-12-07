@@ -47,6 +47,16 @@ cd "$root"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 
 [ -f "$key" ] || { echo "No signing key at $key" >&2; exit 1; }
+# The release's tag must point at the commit these files are built from.
+commit=$(git rev-parse HEAD)
+if [ -z "$stage_only" ]; then
+  [ -z "$(git status --porcelain)" ] || { echo "Commit or stash your changes first: the release is tagged at HEAD." >&2; exit 1; }
+  git fetch --quiet origin "$commit" 2>/dev/null || { echo "Push $commit first: the release is tagged there." >&2; exit 1; }
+  for repo in $repos; do
+    tagged=$(gh api "repos/$repo/commits/v$version" --jq .sha 2>/dev/null || true)
+    [ -z "$tagged" ] || [ "$tagged" = "$commit" ] || { echo "v$version in $repo already points at $tagged, not $commit." >&2; exit 1; }
+  done
+fi
 cargo build --quiet --release
 cargo build --quiet --release --target x86_64-pc-windows-gnu
 
@@ -72,7 +82,7 @@ if [ -n "$stage_only" ]; then
   exit 0
 fi
 for repo in $repos; do
-  gh release create "v$version" --repo "$repo" --title "Carryover $version" --notes "${notes:-Carryover $version}" \
+  gh release create "v$version" --repo "$repo" --target "$commit" --title "Carryover $version" --notes "${notes:-Carryover $version}" \
     "$stage/Carryover-Setup.exe" "$stage/Carryover-Mac.dmg" "$stage"/carryover-* "$stage/manifest.json" "$stage/manifest.json.sig" \
     "$linux/Carryover-Linux-x86_64.tar.gz" "$linux/Carryover-Linux-SHA256SUMS.txt" "$linux/Carryover-Linux-Source.tar.gz" "$linux/carryover-linux-x86_64"
 done

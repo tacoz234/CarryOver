@@ -52,6 +52,19 @@ fn settle() {
 }
 
 #[test]
+fn dialing_skips_addresses_that_are_not_in_the_group() {
+    // As when an invite lists an address that, on this network, is this
+    // computer or a computer in another group.
+    let (a, b, stranger) = (node("a", KEY), node("b", KEY), node("x", [42; 32]));
+    a.hub.dial(Arc::new(Mutex::new(vec![
+        a.address.to_string(),
+        stranger.address.to_string(),
+        b.address.to_string(),
+    ])));
+    wait_for("connection past the first two", || b.hub.peer_count() == 1);
+}
+
+#[test]
 fn copies_sync_both_ways_without_echoing() {
     let (a, b) = (node("a", KEY), node("b", KEY));
     connect(&a, &b);
@@ -348,14 +361,13 @@ fn text_already_on_the_clipboard_is_not_rewritten() {
     assert_eq!(a.clipboard.writes(), 1);
 
     // It still counts as the latest clip, so the phone sees itself as up to
-    // date. The phone sent it without saying who copied it, so the reply
-    // names the phone.
+    // date. It's the same copy, so a, which copied it, keeps the credit.
     sealer.send(&mut stream, &Message::Latest).unwrap();
     let Message::Clip { id, text, from } = next(&mut opener, &mut stream).unwrap() else {
         panic!("expected a clip");
     };
     assert_eq!((id.as_str(), text.as_str()), ("a3", "same text"));
-    assert_eq!(from.map(|origin| origin.device).as_deref(), Some("phone"));
+    assert_eq!(from.map(|origin| origin.device).as_deref(), Some("a"));
 }
 
 #[test]

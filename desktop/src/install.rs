@@ -177,9 +177,12 @@ pub fn install_in(dir: &Path) -> Result<PathBuf> {
             copy_over(&current, &target)?;
             // From a folder with the WebView2 loader beside the program,
             // which it needs there too.
+            // Running from the install folder itself, as a copy installed
+            // as copyblip.exe does, the loader is already in place.
             let loader = current.with_file_name("WebView2Loader.dll");
-            if loader.exists() {
-                copy_over(&loader, &target.with_file_name("WebView2Loader.dll"))?;
+            let installed_loader = target.with_file_name("WebView2Loader.dll");
+            if loader.exists() && !same_file(&loader, &installed_loader) {
+                copy_over(&loader, &installed_loader)?;
             }
         }
         if let Err(error) = shortcut(&target) {

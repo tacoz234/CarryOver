@@ -48,7 +48,7 @@ impl Config {
     }
 
     /// A link that joins a device to this group. Scanned as a QR code by the
-    /// iPhone's camera, or pasted into `copyblip join`.
+    /// iPhone's camera, or pasted into `carryover join`.
     pub fn invite_link(&self) -> String {
         let own = if_addrs::get_if_addrs()
             .unwrap_or_default()

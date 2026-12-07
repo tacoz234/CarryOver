@@ -36,7 +36,8 @@ The privacy URL and the App Privacy data-collection label are separate settings.
 
 - `metadata.en-US.json`: store copy, URLs, privacy answers and intended settings. This is a preparation file, not a raw App Store Connect API request.
 - `review-notes.txt`: steps to review the real local-network workflow with the free computer companion. The app has no account or demo login.
-- `screenshots/en-US`: real simulator captures using synthetic clipboard items and an isolated test group; no production pairing keys or personal clipboard contents. Required medium iPhone: 1206 × 2622; additional large iPhone: 1320 × 2868; iPad: 2064 × 2752. These are PNG app screenshots, not generated mockups.
+- `screenshots/en-US`: five screenshots for each required size (medium iPhone 1206 × 2622, large iPhone 1320 × 2868, iPad 2064 × 2752), in upload order: a "Copy here. Paste there." graphic, the iPhone or iPad app after receiving a clip, adding a device by QR code, the computer app's device list, and a privacy summary. Upload them in that order: the first three show in search results.
+- `screenshots/source`: what makes them. `make.py` renders `slides.html`; `captures/` holds real iOS Simulator captures (iPhone 18 Pro Max and 13-inch iPad Pro, iOS 27.2) and renders of the computer app's own window (`desktop.py`). All use throwaway test groups with sample clips, never production pairing keys or personal clipboard contents. Changing screenshots needs a new App Store version; an approved version's screenshots are locked.
 - `ExportOptions.plist`: automatic App Store distribution signing. Private signing keys and API credentials must stay outside the repository.
 
 Public URLs:

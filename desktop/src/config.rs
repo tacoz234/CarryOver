@@ -49,18 +49,25 @@ impl Config {
     /// A link that joins a device to this group. Scanned as a QR code by the
     /// iPhone's camera, or pasted into `copyblip join`.
     pub fn invite_link(&self) -> String {
-        let mut addresses = self.pairing_addresses.clone();
-        if let Ok(interfaces) = if_addrs::get_if_addrs() {
-            for interface in interfaces {
-                let endpoint = std::net::SocketAddr::new(interface.ip(), DEFAULT_PORT).to_string();
-                if local_endpoint(&endpoint) && !addresses.contains(&endpoint) {
-                    addresses.push(endpoint);
-                }
+        let own = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|interface| std::net::SocketAddr::new(interface.ip(), DEFAULT_PORT).to_string());
+        self.invite_link_from(own)
+    }
+
+    /// This computer's own addresses come first: the addresses it was
+    /// invited with belong to another device and go stale when DHCP moves
+    /// it, so they must never crowd this computer's out of the 16 allowed.
+    fn invite_link_from(&self, own: impl IntoIterator<Item = String>) -> String {
+        let mut addresses: Vec<String> = Vec::new();
+        for address in own.into_iter().chain(self.pairing_addresses.iter().cloned()) {
+            if local_endpoint(&address) && !addresses.contains(&address) {
+                addresses.push(address);
             }
         }
         let peers: String = addresses
             .iter()
-            .filter(|address| local_endpoint(address))
             .take(16)
             .map(|address| format!("&peer={address}"))
             .collect();
@@ -159,11 +166,18 @@ impl Config {
 
 fn local_endpoint(text: &str) -> bool {
     match text.parse::<std::net::SocketAddr>() {
-        Ok(std::net::SocketAddr::V4(address)) => {
-            address.port() > 0 && (address.ip().is_private() || address.ip().is_link_local())
-        }
+        Ok(std::net::SocketAddr::V4(address)) => address.port() > 0 && local_ipv4(*address.ip()),
         _ => false,
     }
+}
+
+/// Private and link-local addresses, plus the 100.64.0.0/10 shared range
+/// that Tailscale and other mesh VPNs assign. A computer on another network
+/// can often reach the group only through its VPN address, and mDNS doesn't
+/// cross the VPN, so dropping these left such a computer with nothing to dial.
+fn local_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    ip.is_private() || ip.is_link_local() || (first == 100 && second & 0xc0 == 64)
 }
 
 /// Accepts an invite link or a bare pairing code, and returns the key.
@@ -284,6 +298,34 @@ mod tests {
                 .unwrap()
                 .pairing_addresses
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn invites_carry_vpn_addresses_but_not_public_ones() {
+        let code = hex::encode([7; 32]);
+        let config = Config::from_invite(&format!("carryover://join?code={code}&peer=100.64.0.2:47820&peer=100.127.255.1:47820&peer=100.63.0.1:47820&peer=100.128.0.1:47820")).unwrap();
+        assert_eq!(
+            config.pairing_addresses,
+            ["100.64.0.2:47820", "100.127.255.1:47820"]
+        );
+    }
+
+    #[test]
+    fn invites_list_own_addresses_before_inherited_ones() {
+        let mut config = Config::new(&[7; 32]);
+        config.pairing_addresses = (0..16).map(|i| format!("192.168.9.{i}:47820")).collect();
+        let link = config.invite_link_from([
+            "192.168.50.35:47820".to_owned(),
+            "100.64.0.2:47820".to_owned(),
+            "127.0.0.1:47820".to_owned(),
+            "192.168.9.0:47820".to_owned(),
+        ]);
+        let joined = Config::from_invite(&link).unwrap();
+        assert_eq!(joined.pairing_addresses.len(), 16);
+        assert_eq!(
+            joined.pairing_addresses[..3],
+            ["192.168.50.35:47820", "100.64.0.2:47820", "192.168.9.0:47820"]
         );
     }
 

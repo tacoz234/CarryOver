@@ -312,7 +312,7 @@ fn main() -> Result<()> {
     };
     match command {
         Command::Init { force } => {
-            let config = Config::new(&rand::random());
+            let config = Config::new(&rand::random()).with_saved_device(&dir);
             config.save(&dir, force)?;
             println!(
                 "New group created. Run `copyblip join` on your other devices with this code:"
@@ -323,7 +323,7 @@ fn main() -> Result<()> {
             eprintln!("Paste the invite link or pairing code, then press Enter:");
             let mut code = String::new();
             std::io::stdin().read_line(&mut code)?;
-            let config = Config::from_invite(&code)?;
+            let config = Config::from_invite(&code)?.with_saved_device(&dir);
             config.save(&dir, force)?;
             println!("Joined. Start syncing with `copyblip run`.");
         }
@@ -363,6 +363,9 @@ fn main() -> Result<()> {
                 detach_console(&dir.join("copyblip.log"))?;
             }
             let config = Config::load(&dir)?;
+            // Backfill the device-id sidecar on upgraded installs so it is
+            // already in place if config.json is later removed.
+            let _ = config.keep_device_id(&dir);
             let key = config.key()?;
             let clipboard = open_clipboard(pasteboard)?;
             if let Some(note) = clipboard.startup_note() {
@@ -376,6 +379,13 @@ fn main() -> Result<()> {
                 name.unwrap_or_else(device_name),
                 clipboard,
             );
+            // Load saved devices, tombstones, and history before accepting or
+            // initiating any peer connections so early hellos don't race with
+            // an empty device book.
+            if tray {
+                hub.remember_devices(dir.join("devices.json"));
+                hub.keep_history(dir.join("history"));
+            }
             if !config.pairing_addresses.is_empty() {
                 hub.dial(Arc::new(std::sync::Mutex::new(
                     config.pairing_addresses.clone(),
@@ -391,8 +401,6 @@ fn main() -> Result<()> {
                     .join("Library/Logs/CopyBlip.log");
                 #[cfg(any(windows, target_os = "linux"))]
                 let log = dir.join("copyblip.log");
-                hub.remember_devices(dir.join("devices.json"));
-                hub.keep_history(dir.join("history"));
                 let app = copyblip::app::App::start(hub, dir.clone(), config, log)?;
                 copyblip::tray::run(app, &dir, window);
             }

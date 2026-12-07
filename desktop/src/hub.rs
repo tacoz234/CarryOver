@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(10);
 const SEEN_LIMIT: usize = 512;
+const MAX_FORGOTTEN: usize = 128;
 
 type Hash = [u8; 32];
 
@@ -145,47 +146,118 @@ pub struct DeviceStatus {
 struct Known {
     name: String,
     last_seen: u64,
+    /// Highest raw `last_seen` reported by peers, so forgetting suppresses
+    /// replays even if a peer's clock is ahead of ours while display and
+    /// outgoing presence stay capped to `now`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported_last_seen: Option<u64>,
 }
 
 #[derive(Default)]
 struct Devices {
     known: BTreeMap<String, Known>,
-    /// Where to save `known`. Unset in tests and plain `run`.
+    /// Devices the user removed locally, mapped to the Unix second when they
+    /// were forgotten. Offline peer reports no newer than this are ignored so
+    /// removed devices aren't gossiped back; connecting directly or being
+    /// reported connected / seen later clears the entry.
+    forgotten: BTreeMap<String, u64>,
+    /// Where to save `known` (with sibling `forgotten.json`). Unset in tests and plain `run`.
     path: Option<PathBuf>,
+}
+
+fn forgotten_path(path: &Path) -> PathBuf {
+    path.with_file_name("forgotten.json")
+}
+
+fn trim_forgotten(forgotten: &mut BTreeMap<String, u64>) {
+    while forgotten.len() > MAX_FORGOTTEN {
+        let Some(oldest) = forgotten
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        forgotten.remove(&oldest);
+    }
 }
 
 impl Devices {
     fn saw(&mut self, device: &str, name: &str) {
+        let cleared = self.forgotten.remove(device).is_some();
         self.known.insert(
             device.to_owned(),
             Known {
                 name: name.to_owned(),
                 last_seen: unix_now(),
+                reported_last_seen: None,
             },
         );
         self.save();
+        if cleared {
+            self.save_forgotten();
+        }
+    }
+
+    fn forget(&mut self, device: &str) {
+        let previous = self
+            .known
+            .remove(device)
+            .map_or(0, |known| known.last_seen.max(known.reported_last_seen.unwrap_or(0)));
+        // Direct connections and `connected: true` reports clear this
+        // tombstone unconditionally, so storing the highest raw reported
+        // timestamp prevents replays under any forward clock skew without
+        // ever blocking a device that genuinely reconnects.
+        let at = unix_now().max(previous);
+        self.forgotten.insert(device.to_owned(), at);
+        trim_forgotten(&mut self.forgotten);
+        self.save();
+        self.save_forgotten();
     }
 
     /// Learns about devices from a peer's report. Doesn't overwrite what
-    /// this device saw itself with older news.
+    /// this device saw itself with older news, caps stored timestamps to `now`,
+    /// and ignores stale offline reports for devices the user forgot.
     fn merge(&mut self, reports: &[Presence], own: &str) {
+        let now = unix_now();
         let mut changed = false;
+        let mut forgotten_changed = false;
         for report in reports.iter().filter(|report| report.device != own) {
+            if let Some(&forgotten_at) = self.forgotten.get(&report.device) {
+                if !report.connected && report.last_seen <= forgotten_at {
+                    continue;
+                }
+                self.forgotten.remove(&report.device);
+                forgotten_changed = true;
+            }
+            let clamped = if report.connected {
+                now
+            } else {
+                report.last_seen.min(now)
+            };
             let known = self.known.entry(report.device.clone()).or_insert_with(|| {
                 changed = true;
                 Known {
                     name: report.name.clone(),
                     last_seen: 0,
+                    reported_last_seen: None,
                 }
             });
-            if report.last_seen > known.last_seen {
-                known.last_seen = report.last_seen;
+            if clamped > known.last_seen {
+                known.last_seen = clamped;
                 known.name = report.name.clone();
+                changed = true;
+            }
+            if !report.connected && report.last_seen > known.reported_last_seen.unwrap_or(0) {
+                known.reported_last_seen = Some(report.last_seen);
                 changed = true;
             }
         }
         if changed {
             self.save();
+        }
+        if forgotten_changed {
+            self.save_forgotten();
         }
     }
 
@@ -193,9 +265,29 @@ impl Devices {
         if let Some(path) = &self.path {
             let result = serde_json::to_vec_pretty(&self.known)
                 .map_err(anyhow::Error::from)
-                .and_then(|json| Ok(std::fs::write(path, json)?));
+                .and_then(|json| crate::config::write_private(path, &json));
             if let Err(error) = result {
                 eprintln!("couldn't save the device list: {error:#}");
+            }
+        }
+    }
+
+    fn save_forgotten(&self) {
+        if let Some(path) = &self.path {
+            let path = forgotten_path(path);
+            let result = if self.forgotten.is_empty() {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(anyhow::Error::from(error)),
+                }
+            } else {
+                serde_json::to_vec_pretty(&self.forgotten)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|json| crate::config::write_private(&path, &json))
+            };
+            if let Err(error) = result {
+                eprintln!("couldn't save forgotten devices: {error:#}");
             }
         }
     }
@@ -319,8 +411,14 @@ impl Hub {
             .ok()
             .and_then(|json| serde_json::from_slice(&json).ok())
             .unwrap_or_default();
+        let mut forgotten: BTreeMap<String, u64> = std::fs::read(forgotten_path(&path))
+            .ok()
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default();
+        trim_forgotten(&mut forgotten);
         *self.devices.lock().unwrap() = Devices {
             known,
+            forgotten,
             path: Some(path),
         };
     }
@@ -365,11 +463,11 @@ impl Hub {
         self.state.lock().unwrap().last_clip = None;
     }
 
-    /// Drops a device from the list. It reappears if it connects again.
+    /// Drops a device from the list. It stays hidden from stale peer reports
+    /// and reappears if it connects again.
     pub fn forget(&self, device: &str) {
-        let mut devices = self.devices.lock().unwrap();
-        devices.known.remove(device);
-        devices.save();
+        self.devices.lock().unwrap().forget(device);
+        self.announce(None);
     }
 
     /// What this device knows, as sent to peers.
@@ -1029,5 +1127,94 @@ mod tests {
         clipboard.copy("hello");
         hub.local_change();
         assert!(matches!(peer.try_recv(), Ok(Message::Clip { text, .. }) if text == "hello"));
+    }
+
+    #[test]
+    fn forgotten_devices_ignore_stale_gossip_until_they_sync_again() {
+        let dir = std::env::temp_dir().join(format!(
+            "copyblip-forgotten-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let devices_file = dir.join("devices.json");
+        let clipboard = Arc::new(MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "self".into(), "Mac".into(), clipboard.clone());
+        hub.remember_devices(devices_file.clone());
+
+        let now = unix_now();
+        let stale_report = Presence {
+            device: "old-linux".into(),
+            name: "cole-linux".into(),
+            connected: false,
+            // Two hours ahead of our clock to exercise large forward skew:
+            // display last_seen is capped to now, and forgetting still suppresses
+            // replays of the exact same stale report.
+            last_seen: now + 7200,
+        };
+        hub.reported(1, vec![stale_report.clone()]);
+        let status = hub.status();
+        assert_eq!(status.devices.len(), 1);
+        assert!(status.devices[0].last_seen <= unix_now());
+
+        // Removing it suppresses stale gossip, even across restarts.
+        hub.forget("old-linux");
+        assert!(hub.status().devices.is_empty());
+        hub.reported(1, vec![stale_report.clone()]);
+        assert!(hub.status().devices.is_empty());
+
+        let reloaded = Hub::new([0; 32], "self".into(), "Mac".into(), clipboard);
+        reloaded.remember_devices(devices_file.clone());
+        reloaded.reported(1, vec![stale_report]);
+        assert!(reloaded.status().devices.is_empty());
+
+        // Coming online through a peer brings it back and clears the tombstone.
+        reloaded.reported(
+            1,
+            vec![Presence {
+                device: "old-linux".into(),
+                name: "cole-linux".into(),
+                connected: true,
+                last_seen: now,
+            }],
+        );
+        assert_eq!(reloaded.status().devices.len(), 1);
+        assert!(!forgotten_path(&devices_file).exists());
+
+        // Forgetting again, then seeing a newer offline timestamp, also brings it back.
+        reloaded.forget("old-linux");
+        reloaded.reported(
+            1,
+            vec![Presence {
+                device: "old-linux".into(),
+                name: "cole-linux".into(),
+                connected: false,
+                last_seen: unix_now() + 120,
+            }],
+        );
+        assert_eq!(reloaded.status().devices.len(), 1);
+
+        // Direct connection always clears a tombstone regardless of timestamp.
+        reloaded.forget("old-linux");
+        reloaded
+            .devices
+            .lock()
+            .unwrap()
+            .saw("old-linux", "cole-linux");
+        assert_eq!(reloaded.status().devices.len(), 1);
+        assert!(reloaded.devices.lock().unwrap().forgotten.is_empty());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forgotten_list_is_bounded() {
+        let mut devices = Devices::default();
+        for i in 0..(MAX_FORGOTTEN + 20) {
+            devices.forgotten.insert(format!("d-{i}"), i as u64);
+        }
+        trim_forgotten(&mut devices.forgotten);
+        assert_eq!(devices.forgotten.len(), MAX_FORGOTTEN);
+        assert!(!devices.forgotten.contains_key("d-0"));
+        assert!(devices.forgotten.contains_key(&format!("d-{}", MAX_FORGOTTEN + 19)));
     }
 }

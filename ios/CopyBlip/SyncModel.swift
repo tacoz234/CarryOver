@@ -34,15 +34,7 @@ final class SyncModel {
     }
 
     /// A device this iPhone has synced with, for the device grid.
-    struct Device: Codable, Hashable, Identifiable {
-        /// As the device reports it, such as coles-Mac-Mini.local.
-        var name: String
-        var lastSeen: Date
-        /// Its device ID, which computers need to add it to their lists.
-        /// Missing from lists saved by older versions until it's seen again.
-        var device: String?
-        var id: String { device ?? name }
-    }
+    typealias Device = KnownDevice
 
     /// A clip this iPhone sent or received, for the Recent list.
     struct HistoryItem: Codable, Identifiable, Equatable {
@@ -69,6 +61,17 @@ final class SyncModel {
     /// Most recently seen first.
     private(set) var devices: [Device] = [] {
         didSet { defaults.set(try? JSONEncoder().encode(devices), forKey: "devices") }
+    }
+
+    /// Locally removed devices, so stale peer gossip doesn't re-add them.
+    private var forgotten: [String: UInt64] = [:] {
+        didSet {
+            if forgotten.isEmpty {
+                defaults.removeObject(forKey: "forgottenDevices")
+            } else {
+                defaults.set(try? JSONEncoder().encode(forgotten), forKey: "forgottenDevices")
+            }
+        }
     }
 
     /// Devices that answered the last sync, or are connected to a computer
@@ -119,19 +122,39 @@ final class SyncModel {
             precondition(Keychain.load() == nil, "Couldn't clear the saved pairing for testing")
         }
         #endif
-        if let saved = defaults.string(forKey: "device") {
+        let loadedGroup = Keychain.load().flatMap { GroupKey(bytes: $0) as GroupKey? }
+        if let saved = Keychain.loadDeviceID(), isValidDeviceID(saved) {
             device = saved
+        } else if loadedGroup != nil, let migrated = defaults.string(forKey: "device"), isValidDeviceID(migrated) {
+            // In-place upgrade on the same device: preserve its existing ID in
+            // Keychain so future uninstall/reinstall keeps the same identity,
+            // while a backup restored to a new phone (where ThisDeviceOnly
+            // Keychain items are absent) gets a fresh ID.
+            device = migrated
+            _ = Keychain.saveDeviceID(migrated)
         } else {
-            device = UUID().uuidString.lowercased()
-            defaults.set(device, forKey: "device")
+            let generated = UUID().uuidString.lowercased()
+            if Keychain.saveDeviceID(generated) {
+                device = generated
+            } else if let fallback = defaults.string(forKey: "device"), isValidDeviceID(fallback) {
+                device = fallback
+            } else {
+                device = generated
+            }
         }
-        group = Keychain.load().flatMap { GroupKey(bytes: $0) as GroupKey? }
+        defaults.set(device, forKey: "device")
+        group = loadedGroup
         needsOnboarding = group == nil || defaults.bool(forKey: "onboardingPending")
         // Left by versions that could sync away from home.
         defaults.removeObject(forKey: "manualAddresses")
         defaults.removeObject(forKey: "relay")
-        devices = Self.bounded(defaults.data(forKey: "devices")
-            .flatMap { try? JSONDecoder().decode([Device].self, from: $0) } ?? [])
+        let savedDevices = defaults.data(forKey: "devices")
+            .flatMap { try? JSONDecoder().decode([Device].self, from: $0) } ?? []
+        let savedForgotten = defaults.data(forKey: "forgottenDevices")
+            .flatMap { try? JSONDecoder().decode([String: UInt64].self, from: $0) } ?? [:]
+        let book = DeviceBook(devices: savedDevices, forgotten: savedForgotten)
+        devices = book.devices
+        forgotten = book.forgotten
         history = (try? Data(contentsOf: Self.historyIndex))
             .flatMap { try? JSONDecoder().decode([HistoryItem].self, from: $0) }?
             .filter { isValidClipID($0.id) } ?? []
@@ -227,6 +250,7 @@ final class SyncModel {
             // devices, which a hello would list, nor its clips.
             stopSyncing()
             devices = []
+            forgotten = [:]
             clearHistory()
         }
         group = key
@@ -307,6 +331,7 @@ final class SyncModel {
         defaults.removeObject(forKey: "onboardingPending")
         addresses = []
         devices = []
+        forgotten = [:]
         clearHistory()
         status = .idle
     }
@@ -329,32 +354,22 @@ final class SyncModel {
         localConnectionVerified = false
     }
 
-    /// Most recent first, at most as many as a hello can list, and with names
-    /// cut to size. Lists saved by older versions may be longer.
-    private static func bounded(_ devices: [Device]) -> [Device] {
-        devices.prefix(maxKnownDevices).map { device in
-            var device = device
-            device.name = clippedDeviceName(device.name)
-            return device
-        }
+    func forgetDevices(at offsets: IndexSet) {
+        var book = DeviceBook(devices: devices, forgotten: forgotten)
+        book.forget(at: offsets)
+        apply(book)
     }
 
-    func forgetDevices(at offsets: IndexSet) {
-        devices.remove(atOffsets: offsets)
+    private func apply(_ book: DeviceBook) {
+        if book.devices != devices { devices = book.devices }
+        if book.forgotten != forgotten { forgotten = book.forgotten }
     }
 
     private func record(_ direction: HistoryItem.Direction, _ content: Content, id: String, peers: [(device: String?, name: String)], peerNames: [String]? = nil) {
         let now = Date()
-        for peer in peers {
-            if let index = Self.matchingIndex(in: devices, device: peer.device, name: peer.name) {
-                let resolvedID = peer.device ?? devices[index].device
-                devices.remove(at: index)
-                devices.insert(Device(name: peer.name, lastSeen: now, device: resolvedID), at: 0)
-            } else {
-                devices.insert(Device(name: peer.name, lastSeen: now, device: peer.device), at: 0)
-            }
-        }
-        if devices.count > maxKnownDevices { devices = Self.bounded(devices) }
+        var book = DeviceBook(devices: devices, forgotten: forgotten)
+        book.recordDirect(peers, now: now)
+        apply(book)
         let names = peerNames ?? peers.map(\.name)
         var text: String?
         switch content {
@@ -577,62 +592,16 @@ final class SyncModel {
     /// The devices this iPhone knows about, as told to computers. It isn't
     /// connected to any of them between syncs.
     private var known: [Presence] {
-        devices.compactMap { item in
-            item.device.map { Presence(device: $0, name: item.name, connected: false, lastSeen: item.lastSeen) }
-        }
-    }
-
-    /// Matches by device ID when both sides have one, falling back to name
-    /// for legacy entries that lack an ID.
-    private static func matchingIndex(in devices: [Device], device: String?, name: String) -> Int? {
-        if let device, let exact = devices.firstIndex(where: { $0.device == device }) {
-            return exact
-        }
-        return devices.firstIndex { existing in
-            (existing.device == nil || device == nil) && existing.name == name
-        }
+        DeviceBook(devices: devices, forgotten: forgotten).presence
     }
 
     /// Updates who's online, and adds devices the computers know about that
     /// this iPhone hasn't synced with yet.
     private func saw(_ seen: Seen) {
         localConnectionVerified = !seen.reached.isEmpty
-        let others = seen.devices.filter { $0.device != device }
-        let reachedPeers: [(device: String?, name: String)] = if !seen.reachedDevices.isEmpty {
-            seen.reachedDevices.map { (device: $0.key, name: $0.value) }
-        } else {
-            seen.reached.map { (device: seen.reachedIDs[$0], name: $0) }
-        }
-        let reachedOnline = seen.reachedDevices.isEmpty
-            ? seen.reached.map { seen.reachedIDs[$0] ?? $0 }
-            : Array(seen.reachedDevices.keys)
-        online = Set(reachedOnline + others.filter(\.connected).map(\.device))
-        let now = Date()
-        var merged = devices
-        for peer in reachedPeers {
-            if let index = Self.matchingIndex(in: merged, device: peer.device, name: peer.name) {
-                let resolvedID = peer.device ?? merged[index].device
-                merged[index] = Device(name: peer.name, lastSeen: now, device: resolvedID)
-            } else {
-                merged.append(Device(name: peer.name, lastSeen: now, device: peer.device))
-            }
-        }
-        for report in others {
-            // A date in the future would keep a device at the front for good.
-            let lastSeen = report.connected ? now : min(report.lastSeen, now)
-            if let index = Self.matchingIndex(in: merged, device: report.device, name: report.name) {
-                if lastSeen >= merged[index].lastSeen {
-                    merged[index].name = report.name
-                }
-                merged[index].lastSeen = max(merged[index].lastSeen, lastSeen)
-                merged[index].device = merged[index].device ?? report.device
-            } else {
-                merged.append(Device(name: report.name, lastSeen: lastSeen, device: report.device))
-            }
-        }
-        merged.sort { $0.lastSeen > $1.lastSeen }
-        merged = Self.bounded(merged)
-        if merged != devices { devices = merged }
+        var book = DeviceBook(devices: devices, forgotten: forgotten)
+        online = book.merge(seen: seen, ownDevice: device)
+        apply(book)
     }
 
     /// Runs one sync at a time: a tap during an automatic sync waits for it.

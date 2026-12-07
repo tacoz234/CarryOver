@@ -110,11 +110,16 @@ impl App {
     /// login, since there's nothing to sync. Then opens setup, so it can join
     /// a group again. The caller quits.
     pub fn leave(&self) -> Result<()> {
+        self.config
+            .lock()
+            .unwrap()
+            .keep_device_id(&self.dir)
+            .context("couldn't preserve this computer's device ID")?;
         self.hub.clear_history();
         self.hub.leave();
         autostart::set_enabled(false)?;
         self.login.store(false, Ordering::Relaxed);
-        for file in ["config.json", "devices.json"] {
+        for file in ["config.json", "devices.json", "forgotten.json"] {
             match std::fs::remove_file(self.dir.join(file)) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                     return Err(error).with_context(|| format!("couldn't remove {file}"));

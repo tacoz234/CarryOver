@@ -175,8 +175,8 @@ fn finish(
         Some(match &invite {
             Some(text) => Config::from_invite(text).map_err(|_| {
                 anyhow::anyhow!("That isn't a Carryover invite link. Copy it again from Add a Device on your other device.")
-            })?,
-            None => Config::new(&rand::random()),
+            })?.with_saved_device(&dir),
+            None => Config::new(&rand::random()).with_saved_device(&dir),
         })
     } else {
         None

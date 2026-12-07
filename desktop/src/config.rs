@@ -5,6 +5,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PORT: u16 = 47820;
+const DEVICE_ID_FILE: &str = "device-id";
+
+fn is_valid_device_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn read_device_id(dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(dir.join(DEVICE_ID_FILE)).ok()?;
+    let id = text.trim();
+    is_valid_device_id(id).then(|| id.to_owned())
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Config {
@@ -68,6 +82,32 @@ impl Config {
         Ok(config)
     }
 
+    /// Reuses this machine's saved device ID if one already exists in `dir`,
+    /// preferring a valid `config.json` over the `device-id` sidecar so
+    /// restoring a config backup wins over a stale sidecar while leaving and
+    /// rejoining still reuses `device-id`.
+    pub fn with_saved_device(mut self, dir: &Path) -> Self {
+        let saved = Self::load(dir)
+            .ok()
+            .map(|config| config.device)
+            .filter(|id| is_valid_device_id(id))
+            .or_else(|| read_device_id(dir));
+        if let Some(device) = saved {
+            self.device = device;
+        }
+        self
+    }
+
+    /// Saves this machine's device ID separately from `config.json`, so
+    /// leaving a group doesn't lose it before the next join.
+    pub fn keep_device_id(&self, dir: &Path) -> Result<()> {
+        if !is_valid_device_id(&self.device) {
+            return Ok(());
+        }
+        fs::create_dir_all(dir)?;
+        write_private(&dir.join(DEVICE_ID_FILE), self.device.as_bytes())
+    }
+
     /// Saves changes to an existing config.
     pub fn update(&self, dir: &Path) -> Result<()> {
         write_private(&dir.join("config.json"), &serde_json::to_vec_pretty(self)?)
@@ -96,8 +136,24 @@ impl Config {
                 path.display()
             );
         }
+        let switching_groups = path.exists()
+            && Self::load(dir)
+                .ok()
+                .is_none_or(|existing| existing.group_key != self.group_key);
         fs::create_dir_all(dir)?;
-        write_private(&path, &serde_json::to_vec_pretty(self)?)
+        // Persist the device-id sidecar before committing config.json so a
+        // write failure doesn't report failure after already changing groups.
+        self.keep_device_id(dir)?;
+        write_private(&path, &serde_json::to_vec_pretty(self)?)?;
+        if switching_groups {
+            // Nothing from the old group—known devices, tombstones, or clips—
+            // should carry over into a new group.
+            for file in ["devices.json", "forgotten.json"] {
+                let _ = fs::remove_file(dir.join(file));
+            }
+            let _ = fs::remove_dir_all(dir.join("history"));
+        }
+        Ok(())
     }
 }
 
@@ -239,5 +295,57 @@ mod tests {
         // Ones that saved addresses or a relay load too. They're dropped.
         let old = r#"{"device":"ab","group_key":"00","peers":["mac:1"],"relay":"wss://x.dev"}"#;
         assert!(serde_json::from_str::<Config>(old).is_ok());
+    }
+
+    #[test]
+    fn saved_device_id_survives_leave_and_rejoin() {
+        let dir = std::env::temp_dir().join(format!(
+            "copyblip-device-id-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        let first = Config::new(&[1; 32]);
+        first.save(&dir, false).unwrap();
+
+        // Simulate Leave Group removing config.json while keeping device-id.
+        fs::remove_file(dir.join("config.json")).unwrap();
+        let rejoined = Config::from_invite(&hex::encode([1; 32]))
+            .unwrap()
+            .with_saved_device(&dir);
+        assert_eq!(rejoined.device, first.device);
+
+        // Existing installs predating device-id still preserve their ID on --force.
+        rejoined.save(&dir, true).unwrap();
+        fs::remove_file(dir.join(DEVICE_ID_FILE)).unwrap();
+        let forced = Config::from_invite(&hex::encode([2; 32]))
+            .unwrap()
+            .with_saved_device(&dir);
+        assert_eq!(forced.device, first.device);
+
+        // Live config.json takes precedence over a stale device-id sidecar.
+        fs::write(dir.join(DEVICE_ID_FILE), "stale-sidecar-id").unwrap();
+        let from_config = Config::from_invite(&hex::encode([2; 32]))
+            .unwrap()
+            .with_saved_device(&dir);
+        assert_eq!(from_config.device, first.device);
+
+        // Switching groups with --force clears old devices, tombstones, and history.
+        fs::write(dir.join("devices.json"), "{}").unwrap();
+        fs::write(dir.join("forgotten.json"), "{}").unwrap();
+        fs::create_dir_all(dir.join("history")).unwrap();
+        fs::write(dir.join("history/clip"), "old").unwrap();
+        from_config.save(&dir, true).unwrap();
+        assert!(!dir.join("devices.json").exists());
+        assert!(!dir.join("forgotten.json").exists());
+        assert!(!dir.join("history").exists());
+        assert_eq!(read_device_id(&dir).as_deref(), Some(first.device.as_str()));
+
+        // Malformed device-id files are ignored.
+        fs::remove_file(dir.join("config.json")).unwrap();
+        fs::write(dir.join(DEVICE_ID_FILE), "../bad id\n").unwrap();
+        let fresh = Config::new(&[3; 32]).with_saved_device(&dir);
+        assert_ne!(fresh.device, "../bad id");
+        assert!(is_valid_device_id(&fresh.device));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

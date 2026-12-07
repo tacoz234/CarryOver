@@ -61,7 +61,10 @@ impl Config {
     /// it, so they must never crowd this computer's out of the 16 allowed.
     fn invite_link_from(&self, own: impl IntoIterator<Item = String>) -> String {
         let mut addresses: Vec<String> = Vec::new();
-        for address in own.into_iter().chain(self.pairing_addresses.iter().cloned()) {
+        for address in own
+            .into_iter()
+            .chain(self.pairing_addresses.iter().cloned())
+        {
             if local_endpoint(&address) && !addresses.contains(&address) {
                 addresses.push(address);
             }
@@ -76,7 +79,10 @@ impl Config {
 
     pub fn from_invite(text: &str) -> Result<Self> {
         let mut config = Self::new(&parse_invite(text)?);
+        // Pasted invites end in a newline, which would otherwise stick to the
+        // last peer and make it unparseable.
         config.pairing_addresses = text
+            .trim()
             .split('?')
             .nth(1)
             .unwrap_or_default()
@@ -312,6 +318,18 @@ mod tests {
     }
 
     #[test]
+    fn pasted_invites_keep_their_last_peer() {
+        let code = hex::encode([7; 32]);
+        for ending in ["\n", "\r\n", " \t\n"] {
+            let config = Config::from_invite(&format!(
+                "carryover://join?code={code}&peer=100.64.0.2:47820{ending}"
+            ))
+            .unwrap();
+            assert_eq!(config.pairing_addresses, ["100.64.0.2:47820"]);
+        }
+    }
+
+    #[test]
     fn invites_list_own_addresses_before_inherited_ones() {
         let mut config = Config::new(&[7; 32]);
         config.pairing_addresses = (0..16).map(|i| format!("192.168.9.{i}:47820")).collect();
@@ -325,7 +343,11 @@ mod tests {
         assert_eq!(joined.pairing_addresses.len(), 16);
         assert_eq!(
             joined.pairing_addresses[..3],
-            ["192.168.50.35:47820", "100.64.0.2:47820", "192.168.9.0:47820"]
+            [
+                "192.168.50.35:47820",
+                "100.64.0.2:47820",
+                "192.168.9.0:47820"
+            ]
         );
     }
 

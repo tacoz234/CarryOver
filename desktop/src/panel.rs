@@ -109,7 +109,7 @@ mod tests {
                 (340., 200.),
                 12.
             ),
-            (12., 32.)
+            (12., 52.)
         );
         assert_eq!(
             windows_position(

@@ -195,7 +195,9 @@ with tempfile.TemporaryDirectory(prefix="carryover-desktop-") as tmp:
         wait(lambda: not visible_panel(), "Escape dismisses popup")
         activate()
         wait(visible_panel, "popup reopens")
-        main_id = subprocess.check_output(["xdotool", "search", "--name", "^Carryover$"]).splitlines()[0]
+        # Only visible windows: xdotool matches names ignoring case, and GTK
+        # gives a hidden window the program's name, carryover.
+        main_id = subprocess.check_output(["xdotool", "search", "--onlyvisible", "--name", "^Carryover$"]).splitlines()[0]
         subprocess.run(["xdotool", "windowactivate", main_id], check=True, timeout=3)
         wait(lambda: not visible_panel(), "focus loss dismisses popup")
         print("PASS: shared popup, left/right activation, pause, toggle, Escape, focus dismissal", flush=True)

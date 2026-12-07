@@ -169,8 +169,16 @@ func isLocalPeer(remote: NWEndpoint?, local: NWEndpoint?) -> Bool {
 }
 
 private func isLocalIPv4(_ b: [UInt8]) -> Bool {
-    b[0] == 10 || b[0] == 127 || (b[0] == 172 && (16...31).contains(b[1]))
+    b[0] == 127 || isSharedRangeIPv4(b)
+}
+
+/// Private, link-local, or `100.64.0.0/10`, which Tailscale and other mesh
+/// VPNs assign. Bonjour doesn't cross those VPNs, so an invite's address may
+/// be the only way to reach a computer on another network.
+func isSharedRangeIPv4(_ b: [UInt8]) -> Bool {
+    b[0] == 10 || (b[0] == 172 && (16...31).contains(b[1]))
         || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254)
+        || (b[0] == 100 && (64...127).contains(b[1]))
 }
 
 /// Runs `body`, cancelling it if it takes longer than `limit`.

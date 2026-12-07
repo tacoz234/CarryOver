@@ -152,12 +152,22 @@ private func phone(found: [NWEndpoint] = [], remembered: [Address] = []) -> Sync
     for text in ["hello", "see carryover://join?code=abc", "carryover://joint"] { #expect(!isInviteLink(text)) }
 }
 
+@Test func invitesCarryLANAndMeshVPNAddressesOnly() {
+    // Matches the desktop's check in config.rs.
+    for endpoint in ["192.168.1.5:47820", "10.0.0.2:1", "169.254.1.1:47820", "100.64.0.2:47820", "100.127.255.255:47820"] {
+        #expect(Address(inviteEndpoint: endpoint) != nil, "\(endpoint)")
+    }
+    for endpoint in ["8.8.8.8:47820", "100.63.255.255:47820", "100.128.0.0:47820", "127.0.0.1:47820", "192.168.1.5:0", "192.168.1.5", "example.com:47820"] {
+        #expect(Address(inviteEndpoint: endpoint) == nil, "\(endpoint)")
+    }
+}
+
 @Test func onlyLocalAddressesAreDialed() {
     func at(_ host: String) -> NWEndpoint { .hostPort(host: NWEndpoint.Host(host), port: 47820) }
-    for host in ["192.168.1.5", "10.0.0.2", "172.20.10.3", "169.254.1.1", "127.0.0.1", "fe80::1", "fd12::5", "::1", "::ffff:192.168.1.5"] {
+    for host in ["192.168.1.5", "10.0.0.2", "172.20.10.3", "169.254.1.1", "100.64.0.1", "100.127.255.254", "127.0.0.1", "fe80::1", "fd7a:115c:a1e0::1", "fd12::5", "::1", "::ffff:192.168.1.5"] {
         #expect(isLocalPeer(remote: at(host), local: at("192.168.1.2")), "\(host)")
     }
-    for host in ["8.8.8.8", "100.64.1.1", "2001:db8:1::5", "::ffff:8.8.8.8"] {
+    for host in ["8.8.8.8", "100.63.255.255", "100.128.0.1", "2001:db8:1::5", "::ffff:8.8.8.8"] {
         #expect(!isLocalPeer(remote: at(host), local: at("192.168.1.2")), "\(host)")
     }
     // A global IPv6 address on the same network, which Bonjour often returns.

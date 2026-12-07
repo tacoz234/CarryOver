@@ -213,7 +213,8 @@ final class SyncModel {
         for address in worked + addresses where !merged.contains(address) {
             merged.append(address)
         }
-        addresses = Array(merged.prefix(8))
+        // As many as an invite carries.
+        addresses = Array(merged.prefix(16))
     }
 
     /// An invite opened from a link, waiting for the user to confirm.
@@ -566,11 +567,13 @@ final class SyncModel {
                 return .upToDate
             }
             let board = UIPasteboard.general
-            let from = (device: received.fromDevice, name: received.from)
+            // Presence is for the computer that answered. The history names
+            // whoever copied it.
+            let from = (device: received.viaDevice, name: received.via)
             guard board.changeCount == changeCount else {
                 // Kept in Recent, so it's a tap away.
                 self.lastClipID = received.id
-                self.record(.received, received.content, id: received.id, peers: [from])
+                self.record(.received, received.content, id: received.id, peers: [from], peerNames: [received.from])
                 return .failed("You copied something while this was arriving, so it's in Recent instead of on your clipboard.")
             }
             switch received.content {
@@ -580,7 +583,7 @@ final class SyncModel {
             self.lastClipID = received.id
             self.handledChangeCount = board.changeCount
             self.markAppWrite()
-            self.record(.received, received.content, id: received.id, peers: [from])
+            self.record(.received, received.content, id: received.id, peers: [from], peerNames: [received.from])
             return .received(Self.preview(received.content), from: received.from, device: received.fromDevice ?? received.from)
         }
     }

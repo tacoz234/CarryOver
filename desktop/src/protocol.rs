@@ -47,6 +47,14 @@ pub struct Presence {
     pub last_seen: u64,
 }
 
+/// The device that copied a clip. It travels with the clip as it's
+/// forwarded, so every device credits the right one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub device: String,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum Message {
@@ -60,11 +68,24 @@ pub enum Message {
     Clip {
         id: String,
         text: String,
+        /// Versions before 0.4.2 leave it out.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient"
+        )]
+        from: Option<Origin>,
     },
     Image {
         id: String,
         #[serde(with = "base64_bytes")]
         png: Vec<u8>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "lenient"
+        )]
+        from: Option<Origin>,
     },
     /// Asks for the most recent clip. Phones send this when opened.
     Latest,
@@ -77,6 +98,12 @@ pub enum Message {
     /// ending the connection.
     #[serde(other)]
     Unknown,
+}
+
+/// A malformed origin is treated as missing, so the clip still arrives.
+fn lenient<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Origin>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 mod base64_bytes {
@@ -251,6 +278,7 @@ mod tests {
         Message::Clip {
             id: "1".into(),
             text: text.into(),
+            from: None,
         }
     }
 
@@ -368,10 +396,51 @@ mod tests {
     }
 
     #[test]
+    fn origin_is_optional_and_round_trips() {
+        // From a version before 0.4.2.
+        let old: Message = serde_json::from_str(r#"{"t":"clip","id":"1","text":"hi"}"#).unwrap();
+        assert_eq!(old, clip("hi"));
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"t":"clip","id":"1","text":"hi"}"#
+        );
+        let new = Message::Clip {
+            id: "1".into(),
+            text: "hi".into(),
+            from: Some(Origin {
+                device: "d".into(),
+                name: "Home Mac".into(),
+            }),
+        };
+        let json = serde_json::to_string(&new).unwrap();
+        assert_eq!(
+            json,
+            r#"{"t":"clip","id":"1","text":"hi","from":{"device":"d","name":"Home Mac"}}"#
+        );
+        assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), new);
+
+        // A malformed one is dropped, not the clip.
+        for bad in [r#""from":5"#, r#""from":{"device":"d"}"#, r#""from":null"#] {
+            let json = format!(r#"{{"t":"clip","id":"1","text":"hi",{bad}}}"#);
+            assert_eq!(
+                serde_json::from_str::<Message>(&json).unwrap(),
+                clip("hi"),
+                "{bad}"
+            );
+            let json = format!(r#"{{"t":"image","id":"1","png":"AA==",{bad}}}"#);
+            assert!(matches!(
+                serde_json::from_str::<Message>(&json).unwrap(),
+                Message::Image { from: None, .. }
+            ));
+        }
+    }
+
+    #[test]
     fn images_travel_as_base64_and_unknown_types_are_tolerated() {
         let image = Message::Image {
             id: "1".into(),
             png: vec![0, 1, 2, 255],
+            from: None,
         };
         let json = serde_json::to_string(&image).unwrap();
         assert_eq!(json, r#"{"t":"image","id":"1","png":"AAEC/w=="}"#);

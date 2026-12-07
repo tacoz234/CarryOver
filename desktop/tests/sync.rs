@@ -52,6 +52,19 @@ fn settle() {
 }
 
 #[test]
+fn dialing_skips_addresses_that_are_not_in_the_group() {
+    // As when an invite lists an address that, on this network, is this
+    // computer or a computer in another group.
+    let (a, b, stranger) = (node("a", KEY), node("b", KEY), node("x", [42; 32]));
+    a.hub.dial(Arc::new(Mutex::new(vec![
+        a.address.to_string(),
+        stranger.address.to_string(),
+        b.address.to_string(),
+    ])));
+    wait_for("connection past the first two", || b.hub.peer_count() == 1);
+}
+
+#[test]
 fn copies_sync_both_ways_without_echoing() {
     let (a, b) = (node("a", KEY), node("b", KEY));
     connect(&a, &b);
@@ -287,6 +300,7 @@ fn a_clip_from_the_phone_reaches_every_device() {
     let clip = Message::Clip {
         id: "a1".into(),
         text: "copied on iPhone".into(),
+        from: None,
     };
     sealer.send(&mut stream, &clip).unwrap();
     wait_for_clip(&b, "copied on iPhone");
@@ -312,6 +326,7 @@ fn a_device_that_missed_a_clip_gets_it_when_the_phone_sends_it_again() {
     let resend = Message::Clip {
         id: "a2".into(),
         text: "copied while c was away".into(),
+        from: None,
     };
     sealer.send(&mut stream, &resend).unwrap();
     wait_for_clip(&c, "copied while c was away");
@@ -338,15 +353,21 @@ fn text_already_on_the_clipboard_is_not_rewritten() {
     let echo = Message::Clip {
         id: "a3".into(),
         text: "same text".into(),
+        from: None,
     };
     sealer.send(&mut stream, &echo).unwrap();
     settle();
     assert_eq!(b.clipboard.writes(), 1);
     assert_eq!(a.clipboard.writes(), 1);
 
-    // It still counts as the latest clip, so the phone sees itself as up to date.
+    // It still counts as the latest clip, so the phone sees itself as up to
+    // date. It's the same copy, so a, which copied it, keeps the credit.
     sealer.send(&mut stream, &Message::Latest).unwrap();
-    assert_eq!(next(&mut opener, &mut stream).unwrap(), echo);
+    let Message::Clip { id, text, from } = next(&mut opener, &mut stream).unwrap() else {
+        panic!("expected a clip");
+    };
+    assert_eq!((id.as_str(), text.as_str()), ("a3", "same text"));
+    assert_eq!(from.map(|origin| origin.device).as_deref(), Some("a"));
 }
 
 #[test]
@@ -381,6 +402,7 @@ fn unknown_message_types_keep_the_connection() {
             &Message::Clip {
                 id: "a4".into(),
                 text: "still connected".into(),
+                from: None,
             },
         )
         .unwrap();

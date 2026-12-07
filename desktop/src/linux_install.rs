@@ -10,7 +10,7 @@ pub fn data_dir() -> Result<PathBuf> {
         .context("can't find the user's application folder")?)
 }
 pub fn program() -> Result<PathBuf> {
-    Ok(data_dir()?.join("Carryover/copyblip"))
+    Ok(data_dir()?.join("Carryover/carryover"))
 }
 pub fn needed() -> bool {
     match (std::env::current_exe(), program()) {
@@ -47,7 +47,7 @@ pub fn install_from_in(source: &Path, dir: &Path) -> Result<PathBuf> {
     let folder = target.parent().unwrap();
     std::fs::create_dir_all(folder)?;
     if source.canonicalize()? != target.canonicalize().unwrap_or_default() {
-        let staged = folder.join(format!(".copyblip-{}", rand::random::<u64>()));
+        let staged = folder.join(format!(".carryover-{}", rand::random::<u64>()));
         let result = (|| -> Result<()> {
             std::fs::copy(source, &staged)?;
             std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
@@ -79,7 +79,7 @@ pub fn install_from_in(source: &Path, dir: &Path) -> Result<PathBuf> {
     // Backward compatibility with the first Linux archive.
     std::fs::write(
         folder.join("uninstall.sh"),
-        format!("#!/bin/sh\nexec \"$(dirname -- \"$0\")/copyblip\" uninstall\n"),
+        format!("#!/bin/sh\nexec \"$(dirname -- \"$0\")/carryover\" uninstall\n"),
     )?;
     refresh_launchers(&applications);
     Ok(target)
@@ -97,6 +97,7 @@ fn remove_files() -> Result<()> {
     let data = data_dir()?;
     for path in [
         program()?,
+        crate::install::legacy_program()?,
         data.join("Carryover/uninstall.sh"),
         data.join("applications/com.coledeterman.carryover.desktop"),
         data.join("icons/hicolor/256x256/apps/carryover.png"),

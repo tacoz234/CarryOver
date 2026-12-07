@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs copyblip as a login item with a menu bar icon. It restarts if it
+# Installs carryover as a login item with a menu bar icon. It restarts if it
 # crashes, but Quit in its menu keeps it stopped until the next login.
 # Undo with uninstall-mac-agent.sh.
 set -eu
@@ -12,9 +12,9 @@ log="$HOME/Library/Logs/CopyBlip.log"
 cd "$root" && cargo build --release --quiet
 mkdir -p "$support" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 # A copy, so rebuilding or cleaning the repo doesn't break the running agent.
-cp target/release/copyblip "$support/copyblip"
+cp target/release/carryover "$support/carryover"
 
-[ -f "$support/config.json" ] || "$support/copyblip" init
+[ -f "$support/config.json" ] || "$support/carryover" init
 
 cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -23,7 +23,7 @@ cat > "$plist" <<EOF
 <dict>
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key>
-  <array><string>$support/copyblip</string><string>run</string><string>--tray</string></array>
+  <array><string>$support/carryover</string><string>run</string><string>--tray</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ProcessType</key><string>Interactive</string>

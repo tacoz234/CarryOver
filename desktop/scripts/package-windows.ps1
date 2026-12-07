@@ -25,8 +25,12 @@ try {
     if ($LASTEXITCODE) { throw 'Reading Carryover build metadata failed' }
     $metadata = $metadataJson | ConvertFrom-Json
     $release = Join-Path $metadata.target_directory "$target\release"
-    $env:CARRYOVER_EXE = Join-Path $release 'copyblip.exe'
-    $loader = Get-ChildItem -Path (Join-Path $release "build\webview2-com-sys-*\out\$loaderArchitecture\WebView2Loader.dll") -File |
+    $env:CARRYOVER_EXE = Join-Path $release 'carryover.exe'
+    # Newer Cargo keeps build output in build\<crate>\<hash>, older Cargo in build\<crate>-<hash>.
+    $loader = Get-ChildItem -Path @(
+        (Join-Path $release "build\webview2-com-sys-*\out\$loaderArchitecture\WebView2Loader.dll"),
+        (Join-Path $release "build\webview2-com-sys\*\out\$loaderArchitecture\WebView2Loader.dll")
+    ) -File -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $loader) { throw "WebView2Loader.dll wasn't produced by the Carryover build" }
     $env:CARRYOVER_LOADER = $loader.FullName

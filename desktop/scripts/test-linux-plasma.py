@@ -15,7 +15,7 @@ import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
 
-binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/copyblip").resolve())
+binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/carryover").resolve())
 bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 
 

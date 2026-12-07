@@ -5,6 +5,11 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/tacoz234/CarryOver"
 
+# The library keeps the app's earlier name; see docs/design.md.
+[[bin]]
+name = "carryover"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0.104"
 base64 = "0.23.1"

@@ -13,12 +13,12 @@ cargo build --release
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/Carryover"
-cp target/release/copyblip "$stage/Carryover/copyblip"
+cp target/release/carryover "$stage/Carryover/carryover"
 cp "$root/../assets/icon.png" "$stage/Carryover/carryover.png"
 cp scripts/install-linux.sh "$stage/Carryover/install.sh"
 cp scripts/uninstall-linux.sh "$stage/Carryover/uninstall.sh"
 cp "$root/../LICENSE" "$stage/Carryover/LICENSE"
 # Raw program can also be included in a signed release manifest.
-cp target/release/copyblip "$output/copyblip-linux-$arch"
+cp target/release/carryover "$output/carryover-linux-$arch"
 tar -czf "$output/Carryover-Linux-$arch.tar.gz" -C "$stage" Carryover
 echo "Created $output/Carryover-Linux-$arch.tar.gz"

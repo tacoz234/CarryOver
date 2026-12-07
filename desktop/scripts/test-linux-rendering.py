@@ -19,7 +19,7 @@ locked = bus.call_sync("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freed
                        "GetActive", None, None, Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
 if locked:
     raise SystemExit("Unlock the KDE desktop before checking rendered pixels.")
-binary = str(Path(sys.argv[1] if len(sys.argv)>1 else "target/release/copyblip").resolve())
+binary = str(Path(sys.argv[1] if len(sys.argv)>1 else "target/release/carryover").resolve())
 with tempfile.TemporaryDirectory(prefix="carryover-rendering-") as root:
     env = dict(os.environ, HOME=root, XDG_CONFIG_HOME=root+"/config", XDG_DATA_HOME=root+"/data")
     # Do not mask the application's renderer selection with a test override.

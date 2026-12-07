@@ -11,7 +11,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(version, about = "Shared clipboard across your devices")]
+#[command(
+    name = "carryover",
+    version,
+    about = "Shared clipboard across your devices"
+)]
 struct Cli {
     /// Where to keep this device's config
     #[arg(long, global = true)]
@@ -45,7 +49,7 @@ enum Command {
         /// Use a private pasteboard instead of the real clipboard (macOS, for testing)
         #[arg(long)]
         pasteboard: Option<String>,
-        /// Run in the background and log to copyblip.log (Windows/Linux)
+        /// Run in the background and log to the config folder (Windows/Linux)
         #[arg(long)]
         background: bool,
         /// Show an icon in the menu bar (macOS) or system tray (Windows/Linux)
@@ -86,7 +90,7 @@ enum Command {
         key: PathBuf,
     },
     /// For publishing: write a signed manifest.json for the programs in a
-    /// folder, named copyblip-<platform>[.exe]
+    /// folder, named carryover-<platform>[.exe]
     #[command(hide = true)]
     ReleaseManifest {
         #[arg(long)]
@@ -315,7 +319,7 @@ fn main() -> Result<()> {
             let config = Config::new(&rand::random()).with_saved_device(&dir);
             config.save(&dir, force)?;
             println!(
-                "New group created. Run `copyblip join` on your other devices with this code:"
+                "New group created. Run `carryover join` on your other devices with this code:"
             );
             println!("{}", config.pairing_code());
         }
@@ -325,14 +329,14 @@ fn main() -> Result<()> {
             std::io::stdin().read_line(&mut code)?;
             let config = Config::from_invite(&code)?.with_saved_device(&dir);
             config.save(&dir, force)?;
-            println!("Joined. Start syncing with `copyblip run`.");
+            println!("Joined. Start syncing with `carryover run`.");
         }
         Command::PairingCode => println!("{}", Config::load(&dir)?.pairing_code()),
         Command::Invite => {
             let link = Config::load(&dir)?.invite_link();
             println!("{}", qr(&link)?);
             println!("On an iPhone, scan this with the Camera app and tap the Carryover link.");
-            println!("On a computer, run `copyblip join` and paste this link:\n{link}");
+            println!("On a computer, run `carryover join` and paste this link:\n{link}");
             println!(
                 "Anyone with this code can read what you copy, so only share it with your own devices."
             );
@@ -518,7 +522,7 @@ This PC stays in your group, so                      installing Carryover again 
             for entry in std::fs::read_dir(&folder)? {
                 let name = entry?.file_name().to_string_lossy().into_owned();
                 let Some(platform) = name
-                    .strip_prefix("copyblip-")
+                    .strip_prefix("carryover-")
                     .map(|rest| rest.trim_end_matches(".exe").to_owned())
                 else {
                     continue;
@@ -534,7 +538,7 @@ This PC stays in your group, so                      installing Carryover again 
                 );
             }
             if files.is_empty() {
-                bail!("no copyblip-<platform> programs in {}", folder.display());
+                bail!("no carryover-<platform> programs in {}", folder.display());
             }
             let manifest = serde_json::to_vec_pretty(&update::Manifest {
                 version,

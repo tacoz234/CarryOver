@@ -2,7 +2,7 @@
 # Run in a disposable container: this owns its X server, session bus and app ports.
 # Dependencies: Xvfb, xauth, openbox, dbus-x11, at-spi2-core, python3-pyatspi.
 set -eu
-binary=${1:-target/debug/copyblip}
+binary=${1:-target/debug/carryover}
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 export CARRYOVER_DESKTOP_TEST=isolated
 export NO_AT_BRIDGE=0

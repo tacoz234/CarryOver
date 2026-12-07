@@ -372,8 +372,14 @@ pub fn repair_bundle_signature() -> Result<()> {
 /// Windows can't overwrite a running program, but it can rename it.
 #[cfg(windows)]
 fn replace(path: &Path, program: &[u8]) -> Result<()> {
-    let old = path.with_file_name("copyblip.old.exe");
-    let new = path.with_file_name("copyblip.new.exe");
+    // Named after the running program: carryover.exe, or copyblip.exe in
+    // copies installed by 0.4.1 or earlier that have updated themselves since.
+    let stem = path
+        .file_stem()
+        .context("no program name")?
+        .to_string_lossy();
+    let old = path.with_file_name(format!("{stem}.old.exe"));
+    let new = path.with_file_name(format!("{stem}.new.exe"));
     let _ = std::fs::remove_file(&old);
     std::fs::write(&new, program)?;
     std::fs::rename(path, &old)?;
@@ -387,7 +393,9 @@ fn replace(path: &Path, program: &[u8]) -> Result<()> {
 /// Removes what an earlier update left behind.
 pub fn clean_up() {
     if let Ok(path) = std::env::current_exe() {
-        let _ = std::fs::remove_file(path.with_file_name("copyblip.old.exe"));
+        for name in ["carryover.old.exe", "copyblip.old.exe"] {
+            let _ = std::fs::remove_file(path.with_file_name(name));
+        }
     }
 }
 
@@ -542,7 +550,7 @@ mod tests {
     fn manifest(version: &str) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "version": version,
-            "files": {"macos-aarch64": {"name": "copyblip-macos-aarch64", "size": 3, "sha256": "ab"}}
+            "files": {"macos-aarch64": {"name": "carryover-macos-aarch64", "size": 3, "sha256": "ab"}}
         }))
         .unwrap()
     }
@@ -584,7 +592,7 @@ mod tests {
     fn only_newer_releases_for_this_platform_count() {
         let parse = |version| serde_json::from_slice::<Manifest>(&manifest(version)).unwrap();
         let release = release_for(parse("0.3.0"), "0.2.0", "macos-aarch64").unwrap();
-        assert_eq!(release.program.name, "copyblip-macos-aarch64");
+        assert_eq!(release.program.name, "carryover-macos-aarch64");
         assert!(release_for(parse("0.2.0"), "0.2.0", "macos-aarch64").is_none());
         assert!(release_for(parse("0.3.0"), "0.2.0", "windows-x86_64").is_none());
     }
@@ -745,7 +753,7 @@ mod tests {
         assert!(
             String::from_utf8(output.stdout)
                 .unwrap()
-                .starts_with("copyblip ")
+                .starts_with("carryover ")
         );
         std::fs::remove_dir_all(bundle.parent().unwrap()).unwrap();
     }

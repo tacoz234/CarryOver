@@ -23,7 +23,8 @@ fn read_device_id(dir: &Path) -> Option<String> {
 #[derive(Serialize, Deserialize)]
 pub struct Config {
     pub device: String,
-    /// LAN addresses supplied by the invite, as a fallback when mDNS is blocked.
+    /// LAN or VPN (such as Tailscale) addresses supplied by the invite, for
+    /// when mDNS is blocked or doesn't reach, as across a VPN.
     #[serde(default)]
     pub pairing_addresses: Vec<String>,
     group_key: String,
@@ -81,17 +82,22 @@ impl Config {
         let mut config = Self::new(&parse_invite(text)?);
         // Pasted invites end in a newline, which would otherwise stick to the
         // last peer and make it unparseable.
-        config.pairing_addresses = text
+        let peers = text
             .trim()
             .split('?')
             .nth(1)
             .unwrap_or_default()
             .split('&')
             .filter_map(|pair| pair.strip_prefix("peer="))
-            .filter(|address| local_endpoint(address))
-            .take(16)
-            .map(str::to_owned)
-            .collect();
+            .filter(|address| local_endpoint(address));
+        for peer in peers {
+            if config.pairing_addresses.len() == 16 {
+                break;
+            }
+            if !config.pairing_addresses.iter().any(|known| known == peer) {
+                config.pairing_addresses.push(peer.to_owned());
+            }
+        }
         Ok(config)
     }
 
@@ -314,6 +320,45 @@ mod tests {
         assert_eq!(
             config.pairing_addresses,
             ["100.64.0.2:47820", "100.127.255.1:47820"]
+        );
+    }
+
+    #[test]
+    fn shared_address_space_boundaries_are_exact() {
+        for accepted in [
+            "100.64.0.0:1",
+            "100.127.255.255:65535",
+            "10.0.0.1:47820",
+            "172.31.255.254:47820",
+            "169.254.0.1:47820",
+        ] {
+            assert!(local_endpoint(accepted), "should accept {accepted}");
+        }
+        for rejected in [
+            "100.63.255.255:47820",
+            "100.128.0.0:47820",
+            "99.64.0.1:47820",
+            "100.64.0.1:0",
+            "[::ffff:100.64.0.1]:47820",
+            "[fd7a:115c:a1e0::1]:47820",
+            "127.0.0.1:47820",
+            "8.8.8.8:47820",
+        ] {
+            assert!(!local_endpoint(rejected), "should reject {rejected}");
+        }
+    }
+
+    #[test]
+    fn repeated_invite_peers_take_one_slot() {
+        let code = hex::encode([7; 32]);
+        let repeats: String = (0..20).map(|_| "&peer=100.64.0.2:47820").collect();
+        let config = Config::from_invite(&format!(
+            "carryover://join?code={code}{repeats}&peer=192.168.50.35:47820"
+        ))
+        .unwrap();
+        assert_eq!(
+            config.pairing_addresses,
+            ["100.64.0.2:47820", "192.168.50.35:47820"]
         );
     }
 

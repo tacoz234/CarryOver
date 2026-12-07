@@ -24,12 +24,12 @@ Early release. Desktop apps include graphical setup and a main window; terminal 
 | Mac agent | Tested on macOS 27 with the real clipboard |
 | Windows agent | Runs on Windows 11; the window and updates aren't tested there yet |
 | Linux agent | x86_64 KDE Plasma/Bazzite: Windows-style popup, setup and lifecycle; see [verification](docs/linux-verification.md) |
-| iPhone app | Build with Xcode; syncs when opened. iPhone to Mac confirmed |
+| iPhone and iPad app | On the [App Store](https://apps.apple.com/app/id6833283899); syncs when opened |
 
 ### Before you install
 
-- Devices must be on the same local network. Carryover does not provide internet or remote-network syncing.
-- The iPhone app currently requires an Xcode build; there is no App Store download. It syncs when opened, rather than continuously in the background.
+- Devices must be on the same local network, or the same Tailscale network. Carryover does not sync over the internet.
+- The iPhone app syncs when opened, rather than continuously in the background.
 - Linux desktop support targets KDE Plasma/Bazzite with compatible runtime libraries. The current published package is x86_64; GNOME Wayland is not supported. See the [Linux guide](docs/linux.md).
 
 ## Install
@@ -43,7 +43,7 @@ Download from the [latest release](https://github.com/tacoz234/CarryOver/release
 
 The wizard asks whether this is your first device. If it is, it starts a group and shows a QR code for adding the next one. If not, paste the invite link from a device that already has Carryover (**Add a Device**, then **Show Link**).
 
-For the iPhone, open `ios/CopyBlip.xcodeproj` in Xcode and run it on your phone, then follow the setup wizard. Join your other devices by scanning their QR code inside Carryover or pasting an invite link, or start a new group on your iPhone. See the [setup guide](docs/iphone-setup.md) for permissions. Opening the app sends your iPhone clipboard if you copied something new, and otherwise gets the latest copy from your other devices. Its main screen shows the devices you sync with and a Recent list of what you sent and received; tap an item to copy it again.
+For the iPhone or iPad, get Carryover from the [App Store](https://apps.apple.com/app/id6833283899), then follow the setup wizard. To build it yourself instead, open `ios/CopyBlip.xcodeproj` in Xcode. Join your other devices by scanning their QR code inside Carryover or pasting an invite link, or start a new group on your iPhone. See the [setup guide](docs/iphone-setup.md) for permissions. Opening the app sends your iPhone clipboard if you copied something new, and otherwise gets the latest copy from your other devices. Its main screen shows the devices you sync with and a Recent list of what you sent and received; tap an item to copy it again.
 
 ## Build it
 

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_PORT: u16 = 47820;
 const DEVICE_ID_FILE: &str = "device-id";
 
-fn is_valid_device_id(id: &str) -> bool {
+pub fn is_valid_device_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
             .bytes()

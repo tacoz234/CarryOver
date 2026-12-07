@@ -39,6 +39,24 @@ import Testing
     #expect(clip == .clip(id: "a", text: "hi"))
 }
 
+@Test func clipsSayWhoCopiedThemLikeTheDesktop() throws {
+    // Same JSON as origin_is_optional_and_round_trips in protocol.rs.
+    let json = #"{"t":"clip","id":"1","text":"hi","from":{"device":"d","name":"Home Mac"}}"#
+    let clip = try JSONDecoder().decode(Message.self, from: Data(json.utf8))
+    #expect(clip == .clip(id: "1", text: "hi", from: Origin(device: "d", name: "Home Mac")))
+    let again = try JSONDecoder().decode(Message.self, from: JSONEncoder().encode(clip))
+    #expect(again == clip)
+    // Older computers leave it out, and nothing is added when there's none.
+    let old = try JSONDecoder().decode(Message.self, from: Data(#"{"t":"clip","id":"1","text":"hi"}"#.utf8))
+    #expect(old == .clip(id: "1", text: "hi"))
+    #expect(!String(decoding: try JSONEncoder().encode(old), as: UTF8.self).contains("from"))
+    // A malformed one is dropped, not the clip.
+    for bad in [#""from":5"#, #""from":{"device":"","name":"X"}"#, #""from":{"device":"d","name":" "}"#] {
+        let message = try JSONDecoder().decode(Message.self, from: Data(#"{"t":"image","id":"1","png":"AA==",\#(bad)}"#.utf8))
+        #expect(message == .image(id: "1", png: Data([0])), "\(bad)")
+    }
+}
+
 private func session(key: GroupKey = GroupKey(bytes: Data(repeating: 7, count: 32))) throws -> (Sealer, Opener, Sealer, Opener) {
     let (ni, nr) = (Handshake.newNonce(), Handshake.newNonce())
     let (si, oi) = try Handshake.keys(group: key, ourNonce: ni, peerHello: Handshake.hello(nonce: nr), role: .initiator)

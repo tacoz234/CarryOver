@@ -66,7 +66,7 @@ On a Windows PC, Mac mini and iPhone (2026-11-10):
 
 During one early run, each agent logged two incoming connections at startup that didn't speak the protocol. They were rejected, and didn't reproduce in 5 more agent runs or against a plain listener. The log now records the source address if they return.
 
-## Joining from another network fails silently (fixed after 0.4.1)
+## Joining from another network fails silently (fixed in 0.4.2)
 
 Reported 2026-12-07. A Windows PC accepted an invite from a Mac, but each side only saw itself. The PC was on `192.168.1.x` behind a different router, while the group was on `192.168.50.x`. The only network they shared was Tailscale (`100.64.0.x`), and the PC was reachable from the Mac there on port 47820.
 
@@ -79,6 +79,6 @@ Accepting the invite still succeeded, because the group key was valid, so nothin
 
 A second problem made invites worse over time: a device put the addresses it had been invited with (another device's addresses, which go stale under DHCP) ahead of its own, and invites hold at most 16. The Mac's invite led with `192.168.50.150`, which the Mac mini had since moved off.
 
-Both are fixed: `100.64.0.0/10` is accepted, and a device lists its own current addresses first. Devices that joined with an old invite need a fresh one, or `"100.64.x.y:47820"` added to `pairing_addresses` in their `config.json`. The iPhone app still rejects `100.64.0.0/10` in `Address(inviteEndpoint:)` and `isLocalPeer`.
+Both are fixed: `100.64.0.0/10` is accepted, and a device lists its own current addresses first. Devices that joined with an old invite need a fresh one, or `"100.64.x.y:47820"` added to `pairing_addresses` in their `config.json`. The iPhone app accepts them from 0.4.2, in both `Address(inviteEndpoint:)` and `isLocalPeer`.
 
 If a joined device sees no one, compare its IPv4 address (`ipconfig`, `ifconfig`) with the inviting device's. A different subnet means it can only connect through an address that's in the invite.

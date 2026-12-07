@@ -91,11 +91,31 @@ public func clippedDeviceName(_ name: String) -> String {
     return result
 }
 
+/// The device that copied a clip. Computers from 0.4.2 on pass it along with
+/// the clip, so the right one gets the credit however the clip got here.
+public struct Origin: Codable, Equatable, Sendable {
+    public let device: String
+    public let name: String
+
+    public init(device: String, name: String) {
+        self.device = device
+        self.name = name
+    }
+
+    /// Nil unless well formed. Anyone in the group could say anything here,
+    /// so it's only ever used as a label.
+    var checked: Origin? {
+        guard isValidDeviceID(device), !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return Origin(device: device, name: clippedDeviceName(name))
+    }
+}
+
 public enum Message: Equatable, Sendable {
     /// Each side lists the other devices it knows about.
     case hello(device: String, name: String, devices: [Presence] = [])
-    case clip(id: String, text: String)
-    case image(id: String, png: Data)
+    /// `from` is who copied it. Versions before 0.4.2 leave it out.
+    case clip(id: String, text: String, from: Origin? = nil)
+    case image(id: String, png: Data, from: Origin? = nil)
     case latest
     /// A computer's devices changed while connected.
     case devices([Presence])
@@ -110,10 +130,10 @@ public enum Content: Equatable, Sendable {
     /// PNG bytes.
     case image(Data)
 
-    func message(id: String) -> Message {
+    func message(id: String, from: Origin? = nil) -> Message {
         switch self {
-        case let .text(text): .clip(id: id, text: text)
-        case let .image(png): .image(id: id, png: png)
+        case let .text(text): .clip(id: id, text: text, from: from)
+        case let .image(png): .image(id: id, png: png, from: from)
         }
     }
 
@@ -126,7 +146,7 @@ public enum Content: Equatable, Sendable {
 }
 
 extension Message: Codable {
-    private enum Keys: String, CodingKey { case t, device, name, id, text, png, devices }
+    private enum Keys: String, CodingKey { case t, device, name, id, text, png, devices, from }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -139,15 +159,20 @@ extension Message: Codable {
                 devices: try c.decodeIfPresent([Presence].self, forKey: .devices) ?? []
             )
         case "clip":
-            self = .clip(id: try c.decode(String.self, forKey: .id), text: try c.decode(String.self, forKey: .text))
+            self = .clip(id: try c.decode(String.self, forKey: .id), text: try c.decode(String.self, forKey: .text), from: Self.origin(c))
         case "image":
             // JSONDecoder reads Data as base64, matching the desktop.
-            self = .image(id: try c.decode(String.self, forKey: .id), png: try c.decode(Data.self, forKey: .png))
+            self = .image(id: try c.decode(String.self, forKey: .id), png: try c.decode(Data.self, forKey: .png), from: Self.origin(c))
         case "latest": self = .latest
         case "devices": self = .devices(try c.decode([Presence].self, forKey: .devices))
         case "ping": self = .ping
         default: self = .unknown
         }
+    }
+
+    /// A malformed `from` is dropped rather than losing the clip.
+    private static func origin(_ c: KeyedDecodingContainer<Keys>) -> Origin? {
+        ((try? c.decodeIfPresent(Origin.self, forKey: .from)) ?? nil)?.checked
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -158,14 +183,16 @@ extension Message: Codable {
             try c.encode(device, forKey: .device)
             try c.encode(name, forKey: .name)
             if !devices.isEmpty { try c.encode(devices, forKey: .devices) }
-        case let .clip(id, text):
+        case let .clip(id, text, from):
             try c.encode("clip", forKey: .t)
             try c.encode(id, forKey: .id)
             try c.encode(text, forKey: .text)
-        case let .image(id, png):
+            try c.encodeIfPresent(from, forKey: .from)
+        case let .image(id, png, from):
             try c.encode("image", forKey: .t)
             try c.encode(id, forKey: .id)
             try c.encode(png, forKey: .png)
+            try c.encodeIfPresent(from, forKey: .from)
         case .latest: try c.encode("latest", forKey: .t)
         case let .devices(devices):
             try c.encode("devices", forKey: .t)

@@ -287,6 +287,7 @@ fn a_clip_from_the_phone_reaches_every_device() {
     let clip = Message::Clip {
         id: "a1".into(),
         text: "copied on iPhone".into(),
+        from: None,
     };
     sealer.send(&mut stream, &clip).unwrap();
     wait_for_clip(&b, "copied on iPhone");
@@ -312,6 +313,7 @@ fn a_device_that_missed_a_clip_gets_it_when_the_phone_sends_it_again() {
     let resend = Message::Clip {
         id: "a2".into(),
         text: "copied while c was away".into(),
+        from: None,
     };
     sealer.send(&mut stream, &resend).unwrap();
     wait_for_clip(&c, "copied while c was away");
@@ -338,15 +340,22 @@ fn text_already_on_the_clipboard_is_not_rewritten() {
     let echo = Message::Clip {
         id: "a3".into(),
         text: "same text".into(),
+        from: None,
     };
     sealer.send(&mut stream, &echo).unwrap();
     settle();
     assert_eq!(b.clipboard.writes(), 1);
     assert_eq!(a.clipboard.writes(), 1);
 
-    // It still counts as the latest clip, so the phone sees itself as up to date.
+    // It still counts as the latest clip, so the phone sees itself as up to
+    // date. The phone sent it without saying who copied it, so the reply
+    // names the phone.
     sealer.send(&mut stream, &Message::Latest).unwrap();
-    assert_eq!(next(&mut opener, &mut stream).unwrap(), echo);
+    let Message::Clip { id, text, from } = next(&mut opener, &mut stream).unwrap() else {
+        panic!("expected a clip");
+    };
+    assert_eq!((id.as_str(), text.as_str()), ("a3", "same text"));
+    assert_eq!(from.map(|origin| origin.device).as_deref(), Some("phone"));
 }
 
 #[test]
@@ -381,6 +390,7 @@ fn unknown_message_types_keep_the_connection() {
             &Message::Clip {
                 id: "a4".into(),
                 text: "still connected".into(),
+                from: None,
             },
         )
         .unwrap();

@@ -39,7 +39,7 @@ Download from the [latest release](https://github.com/tacoz234/CarryOver/release
 - **Windows:** `Carryover-Setup.exe`. Open it and follow the setup wizard. It installs Carryover just for you, with no administrator needed, adds it to the Start menu and to Settings › Apps (where you can uninstall it), and starts it in the notification area.
 - **Mac:** `Carryover-Mac.dmg`. Open it, drag Carryover to Applications, and open it from there. The setup wizard adds it to the menu bar and, if you like, to your login items. The app isn't notarized yet, so the first time macOS blocks it: open **System Settings › Privacy & Security** and choose **Open Anyway**.
 
-**Linux (KDE Plasma/Bazzite, x86_64):** download `Carryover-Linux-x86_64.tar.gz` from the latest release, extract it, and open `Carryover/copyblip` for the setup wizard. See [Linux setup](docs/linux.md) for dependencies and [verification](docs/linux-verification.md) for tested behavior.
+**Linux (KDE Plasma/Bazzite, x86_64):** download `Carryover-Linux-x86_64.tar.gz` from the latest release, extract it, and open `Carryover/carryover` for the setup wizard. See [Linux setup](docs/linux.md) for dependencies and [verification](docs/linux-verification.md) for tested behavior.
 
 The wizard asks whether this is your first device. If it is, it starts a group and shows a QR code for adding the next one. If not, paste the invite link from a device that already has Carryover (**Add a Device**, then **Show Link**).
 
@@ -50,10 +50,10 @@ For the iPhone, open `ios/CopyBlip.xcodeproj` in Xcode and run it on your phone,
 Build from `desktop/` with `cargo build --release`. The program also works from a terminal:
 
 ```sh
-copyblip init          # first device, prints a pairing code
-copyblip join          # other computers, asks for the invite link or code
-copyblip invite        # shows a QR code to scan with an iPhone
-copyblip run           # on every computer
+carryover init         # first device, prints a pairing code
+carryover join         # other computers, asks for the invite link or code
+carryover invite       # shows a QR code to scan with an iPhone
+carryover run          # on every computer
 ```
 
 Build the installation packages with:
@@ -81,7 +81,7 @@ Devices discover each other automatically on the same local network, whether con
 
 The pairing code is the group's only secret, so treat it like a password. Anyone who has it can read everything the group copies.
 
-On Windows, allow `copyblip` through the firewall when asked. On macOS, choose Always Allow if asked about clipboard access.
+On Windows, allow Carryover through the firewall when asked. On macOS, choose Always Allow if asked about clipboard access.
 
 ## Docs
 

@@ -1,9 +1,10 @@
 //! Carryover-Setup.exe, what people download on Windows. It carries
-//! copyblip.exe and the WebView2 loader that copyblip.exe needs beside it,
+//! carryover.exe and the WebView2 loader that carryover.exe needs beside it,
 //! puts both in %LOCALAPPDATA%\CopyBlip, and opens Carryover's setup
-//! wizard from there, which does the rest.
+//! wizard from there, which does the rest. That includes removing the
+//! copyblip.exe of versions up to 0.4.1, once nothing points at it.
 //!
-//! copyblip.exe can't be the download itself: Windows won't start it
+//! carryover.exe can't be the download itself: Windows won't start it
 //! without WebView2Loader.dll in the same folder.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -35,7 +36,7 @@ fn run() -> Result<(), String> {
     let folder = PathBuf::from(base).join("CopyBlip");
     std::fs::create_dir_all(&folder)
         .map_err(|error| format!("Couldn't make {}: {error}", folder.display()))?;
-    let program = folder.join("copyblip.exe");
+    let program = folder.join("carryover.exe");
 
     stop_running();
     write(&program, PROGRAM)?;
@@ -75,9 +76,10 @@ fn stop_running() {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    let _ = hidden("taskkill.exe")
-        .args(["/f", "/im", "copyblip.exe"])
-        .status();
+    // copyblip.exe is the name up to 0.4.1.
+    for image in ["carryover.exe", "copyblip.exe"] {
+        let _ = hidden("taskkill.exe").args(["/f", "/im", image]).status();
+    }
 }
 
 fn control_endpoint() -> Option<(u16, String)> {

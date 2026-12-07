@@ -7,7 +7,7 @@
 # Publishing also requires the Linux artifacts from desktop/scripts/package-linux.sh
 # (built on Linux or in a container), in the folder given by --linux DIR or
 # COPYBLIP_LINUX_DIR: Carryover-Linux-x86_64.tar.gz, Carryover-Linux-SHA256SUMS.txt,
-# Carryover-Linux-Source.tar.gz and copyblip-linux-x86_64. They are attached as
+# Carryover-Linux-Source.tar.gz and carryover-linux-x86_64. They are attached as
 # plain assets only. The Linux program is kept out of the signed manifest, since
 # Linux installs can't relaunch after an update yet; Linux users update manually.
 #
@@ -31,7 +31,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 notes=${1:-}
-linux_assets="Carryover-Linux-x86_64.tar.gz Carryover-Linux-SHA256SUMS.txt Carryover-Linux-Source.tar.gz copyblip-linux-x86_64"
+linux_assets="Carryover-Linux-x86_64.tar.gz Carryover-Linux-SHA256SUMS.txt Carryover-Linux-Source.tar.gz carryover-linux-x86_64"
 if [ -z "$stage_only" ] && [ -z "$linux" ]; then
   echo "Publishing needs the Linux artifacts: pass --linux DIR (see the header)." >&2
   exit 1
@@ -55,13 +55,14 @@ if [ -z "$stage_only" ]; then
   trap 'rm -rf "$stage"' EXIT
 fi
 mkdir -p "$stage"
-cp target/release/copyblip "$stage/copyblip-macos-$(uname -m | sed s/arm64/aarch64/)"
-cp target/x86_64-pc-windows-gnu/release/copyblip.exe "$stage/copyblip-windows-x86_64.exe"
-target/release/copyblip release-manifest --key "$key" --version "$version" --notes "$notes" "$stage"
-# The installers. copyblip.exe alone won't start: it needs WebView2Loader.dll
+cp target/release/carryover "$stage/carryover-macos-$(uname -m | sed s/arm64/aarch64/)"
+cp target/x86_64-pc-windows-gnu/release/carryover.exe "$stage/carryover-windows-x86_64.exe"
+target/release/carryover release-manifest --key "$key" --version "$version" --notes "$notes" "$stage"
+# The installers. carryover.exe alone won't start: it needs WebView2Loader.dll
 # beside it, which Carryover-Setup.exe brings. Installed copies already have
-# the DLL, so updates replace only the program. Not named copyblip-*, so the
-# manifest skips them.
+# the DLL, so updates replace only the program. Not named carryover-*, so the
+# manifest skips them. Copies up to 0.4.1 installed the program as copyblip,
+# and keep that name when they update from these files.
 scripts/package-windows.sh "$stage/Carryover-Setup.exe"
 scripts/package-mac.sh "$stage"
 rm -rf "$stage/Carryover.app"
@@ -72,7 +73,7 @@ if [ -n "$stage_only" ]; then
 fi
 for repo in $repos; do
   gh release create "v$version" --repo "$repo" --title "Carryover $version" --notes "${notes:-Carryover $version}" \
-    "$stage/Carryover-Setup.exe" "$stage/Carryover-Mac.dmg" "$stage"/copyblip-* "$stage/manifest.json" "$stage/manifest.json.sig" \
-    "$linux/Carryover-Linux-x86_64.tar.gz" "$linux/Carryover-Linux-SHA256SUMS.txt" "$linux/Carryover-Linux-Source.tar.gz" "$linux/copyblip-linux-x86_64"
+    "$stage/Carryover-Setup.exe" "$stage/Carryover-Mac.dmg" "$stage"/carryover-* "$stage/manifest.json" "$stage/manifest.json.sig" \
+    "$linux/Carryover-Linux-x86_64.tar.gz" "$linux/Carryover-Linux-SHA256SUMS.txt" "$linux/Carryover-Linux-Source.tar.gz" "$linux/carryover-linux-x86_64"
 done
 echo "Published Carryover $version. Installed copies pick it up within 6 hours, or at their next start."

@@ -65,7 +65,7 @@ Each side's first frame is `hello`. Nothing else is sent until the peer's `hello
 
 ## Invite links
 
-`carryover://join?code=<pairing code>`. Devices also accept `copyblip://`, from before the app was renamed, and ignore other parameters, such as the `relay` that older versions added. `copyblip invite` shows this as a QR code, and the iPhone app opens it after asking.
+`carryover://join?code=<pairing code>`. Devices also accept `copyblip://`, from before the app was renamed, and ignore other parameters, such as the `relay` that older versions added. `carryover invite` shows this as a QR code, and the iPhone app opens it after asking.
 
 ## Known limits
 

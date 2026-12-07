@@ -1,9 +1,11 @@
 //! Putting Carryover in place on this computer, and starting it.
 //!
-//! - **Windows:** the program lives at `%LOCALAPPDATA%\CopyBlip\copyblip.exe`,
-//!   where earlier versions put it, so their updates and login items keep
-//!   working. Installing also adds a Start menu shortcut and an entry in
-//!   Settings › Apps, whose Uninstall runs `copyblip.exe uninstall`.
+//! - **Windows:** the program lives at `%LOCALAPPDATA%\CopyBlip\carryover.exe`,
+//!   in the folder earlier versions used. Copies installed by 0.4.1 or earlier are
+//!   `copyblip.exe` there, and keep that name as they update themselves;
+//!   installing again moves them to `carryover.exe`. Installing also adds a
+//!   Start menu shortcut and an entry in Settings › Apps, whose Uninstall runs
+//!   `carryover.exe uninstall`.
 //! - **macOS:** the app stays wherever it was dragged, normally
 //!   Applications. Installing points the login item at it.
 use crate::autostart;
@@ -21,10 +23,13 @@ pub fn needed() -> bool {
     }
     #[cfg(windows)]
     {
-        let (Ok(current), Ok(installed)) = (std::env::current_exe(), program()) else {
+        let (Ok(current), Ok(installed), Ok(legacy)) =
+            (std::env::current_exe(), program(), legacy_program())
+        else {
             return true;
         };
-        !same_file(&current, &installed)
+        // A copyblip.exe that updated itself is installed too.
+        !same_file(&current, &installed) && !same_file(&current, &legacy)
     }
     #[cfg(target_os = "macos")]
     {
@@ -43,7 +48,7 @@ pub fn program() -> Result<PathBuf> {
     #[cfg(windows)]
     {
         let base = std::env::var_os("LOCALAPPDATA").context("no LOCALAPPDATA folder")?;
-        Ok(PathBuf::from(base).join("CopyBlip").join("copyblip.exe"))
+        Ok(PathBuf::from(base).join("CopyBlip").join("carryover.exe"))
     }
     #[cfg(target_os = "linux")]
     {
@@ -52,6 +57,67 @@ pub fn program() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         Ok(std::env::current_exe()?)
+    }
+}
+
+/// Where versions up to 0.4.1 installed the program, as `copyblip`.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn legacy_program() -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        Ok(program()?.with_file_name("copyblip.exe"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(program()?.with_file_name("copyblip"))
+    }
+}
+
+/// The installed program, for when this copy doesn't need installing: on
+/// Windows, a `copyblip.exe` that updated itself rather than the
+/// `carryover.exe` that isn't there yet.
+pub fn installed_program() -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let current = std::env::current_exe()?;
+        if same_file(&current, &legacy_program()?) {
+            return Ok(current);
+        }
+    }
+    program()
+}
+
+/// Removes the `copyblip` program left by a version up to 0.4.1, once the
+/// login item, shortcut and Settings › Apps entry point at the new one.
+pub fn remove_legacy() {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let Ok(legacy) = legacy_program() else {
+            return;
+        };
+        let Ok(current) = std::env::current_exe() else {
+            return;
+        };
+        #[cfg(windows)]
+        let running_it = same_file(&current, &legacy);
+        #[cfg(target_os = "linux")]
+        let running_it = current.canonicalize().ok() == legacy.canonicalize().ok();
+        if !legacy.exists() || running_it {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            // Not kill_others(): the new carryover.exe is running by now.
+            kill_image("copyblip.exe");
+            // Left by 0.3.2's setup.cmd, which ran copyblip.exe.
+            let invite = legacy.with_file_name("invite.cmd");
+            if let Ok(text) = std::fs::read_to_string(&invite) {
+                let _ = std::fs::write(&invite, text.replace("copyblip.exe", "carryover.exe"));
+            }
+        }
+        if let Err(error) = std::fs::remove_file(&legacy) {
+            eprintln!("couldn't remove {}: {error}", legacy.display());
+        }
     }
 }
 
@@ -96,6 +162,10 @@ pub fn install() -> Result<PathBuf> {
 /// returns where it went.
 pub fn install_in(dir: &Path) -> Result<PathBuf> {
     stop_running_in(dir);
+    // Versions too old to listen, such as 0.3.2, are still running. Writing
+    // carryover.exe beside their copyblip.exe wouldn't stop them.
+    #[cfg(windows)]
+    kill_others();
     let target = program()?;
     #[cfg(target_os = "linux")]
     crate::linux_install::install_from_in(&std::env::current_exe()?, dir)?;
@@ -144,12 +214,19 @@ fn copy_over(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
-/// Ends other copyblip.exe processes, but not this one.
+/// Ends other Carryover processes, under either program name, but not this one.
 #[cfg(windows)]
 fn kill_others() {
+    kill_image("carryover.exe");
+    kill_image("copyblip.exe");
+}
+
+/// Ends processes running `image`, but not this one.
+#[cfg(windows)]
+fn kill_image(image: &str) {
     let filter = format!("PID ne {}", std::process::id());
     let _ = hidden("taskkill.exe")
-        .args(["/f", "/im", "copyblip.exe", "/fi", &filter])
+        .args(["/f", "/im", image, "/fi", &filter])
         .status();
 }
 

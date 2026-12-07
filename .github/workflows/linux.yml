@@ -15,15 +15,15 @@ jobs:
       - run: cargo build --locked
         working-directory: desktop
       - name: Exercise the X11 clipboard
-        run: xvfb-run -a desktop/scripts/test-linux-clipboard.sh desktop/target/debug/copyblip
+        run: xvfb-run -a desktop/scripts/test-linux-clipboard.sh desktop/target/debug/carryover
       - name: Exercise two real agents and independent clipboards
-        run: python3 scripts/test-linux-sync.py target/debug/copyblip
+        run: python3 scripts/test-linux-sync.py target/debug/carryover
         working-directory: desktop
       - name: Exercise the desktop UI and lifecycle
-        run: scripts/test-linux-desktop.sh target/debug/copyblip
+        run: scripts/test-linux-desktop.sh target/debug/carryover
         working-directory: desktop
       - name: Exercise native Wayland clipboard
-        run: python3 scripts/test-linux-wayland.py target/debug/copyblip
+        run: python3 scripts/test-linux-wayland.py target/debug/carryover
         working-directory: desktop
   windows-build:
     runs-on: ubuntu-24.04

@@ -120,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix="carryover-desktop-") as tmp:
     opener.chmod(0o755)
     env["PATH"] = str(root / "bin") + ":" + env["PATH"]
     config = root / "custom profile/CopyBlip/config.json"
-    installed = root / "data/Carryover/copyblip"
+    installed = root / "data/Carryover/carryover"
     login = root / "config/autostart/com.coledeterman.carryover.desktop"
     log = (root / "desktop.log").open("w+")
     process = subprocess.Popen([binary, "--config-dir", str(config.parent)], env=env, stdout=log, stderr=log)

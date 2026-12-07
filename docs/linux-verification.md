@@ -28,7 +28,7 @@ The popup page (`panel.html`), main window, setup page, panel command parsing an
 
 The setup page was present in the accessibility tree but painted as a solid blank surface. A host WebKit probe reproduced GBM buffer errors; disabling the DMA-BUF renderer produced the welcome text and controls. Carryover now selects that compatible renderer before starting GTK/WebKit when `/sys/module/nvidia` exists, while respecting explicit user overrides.
 
-`python3 scripts/test-linux-rendering.py target/release/copyblip` verifies actual setup pixels on the unlocked host and fails a uniformly blank surface. The fixed release rendered 2,459 distinct pixel colors in its 560 × 580 setup client area. This check supplements the existing DOM and popup-behavior tests; the earlier verification did not catch this rendering failure.
+`python3 scripts/test-linux-rendering.py target/release/carryover` verifies actual setup pixels on the unlocked host and fails a uniformly blank surface. The fixed release rendered 2,459 distinct pixel colors in its 560 × 580 setup client area. This check supplements the existing DOM and popup-behavior tests; the earlier verification did not catch this rendering failure.
 
 ## Connected-device tray regression
 
@@ -42,13 +42,13 @@ From `desktop/`, use a disposable development container for the desktop tests. T
 cargo test --locked
 cargo build --locked
 xvfb-run -a env -u WAYLAND_DISPLAY cargo test --locked --lib clipboard::linux::tests::real_clipboard -- --ignored
-xvfb-run -a scripts/test-linux-clipboard.sh target/debug/copyblip
-python3 scripts/test-linux-sync.py target/debug/copyblip
-scripts/test-linux-desktop.sh target/debug/copyblip
-python3 scripts/test-linux-wayland.py target/debug/copyblip
+xvfb-run -a scripts/test-linux-clipboard.sh target/debug/carryover
+python3 scripts/test-linux-sync.py target/debug/carryover
+scripts/test-linux-desktop.sh target/debug/carryover
+python3 scripts/test-linux-wayland.py target/debug/carryover
 ```
 
-Sway must run as an unprivileged user. The optional `python3 scripts/test-linux-plasma.py target/debug/copyblip` runs a brief popup check on the actual Plasma host and refuses to run if another Carryover agent owns the control port. It requires the host's Python GI bindings, xprop and xwininfo. It temporarily shows the test popup; it doesn't install the application or write the clipboard. The host must remain idle during that check so keyboard focus stays with the test popup.
+Sway must run as an unprivileged user. The optional `python3 scripts/test-linux-plasma.py target/debug/carryover` runs a brief popup check on the actual Plasma host and refuses to run if another Carryover agent owns the control port. It requires the host's Python GI bindings, xprop and xwininfo. It temporarily shows the test popup; it doesn't install the application or write the clipboard. The host must remain idle during that check so keyboard focus stays with the test popup.
 
 Linux CI runs the unit/protocol tests, X11 clipboard tests, two-agent sync, full desktop flow and native Wayland clipboard checks.
 

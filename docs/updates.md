@@ -29,7 +29,7 @@ On the Mac that holds the release key:
    desktop/scripts/publish-release.sh --linux DIR "What changed"
    ```
 
-   `DIR` holds the Linux files built by `desktop/scripts/package-linux.sh` on Linux: `Carryover-Linux-x86_64.tar.gz`, `Carryover-Linux-SHA256SUMS.txt`, `Carryover-Linux-Source.tar.gz` and `copyblip-linux-x86_64`. They're attached to the release but kept out of the signed manifest, since Linux updates are manual.
+   `DIR` holds the Linux files built by `desktop/scripts/package-linux.sh` on Linux: `Carryover-Linux-x86_64.tar.gz`, `Carryover-Linux-SHA256SUMS.txt`, `Carryover-Linux-Source.tar.gz` and `carryover-linux-x86_64`. They're attached to the release but kept out of the signed manifest, since Linux updates are manual.
 
 This builds the Mac and Windows programs and their installers (`Carryover-Setup.exe` and `Carryover-Mac.dmg`), writes and signs `manifest.json`, and publishes them as a release on [tacoz234/CarryOver](https://github.com/tacoz234/CarryOver/releases). Releases before 0.3.2 updated from the old `tacoz234/copyblip-releases` repo.
 
@@ -47,6 +47,6 @@ For an automatic-update smoke test, transfer a signed test feed from the release
 
 ## Linux download added to v0.4.0
 
-The Linux x86_64 package is published as `Carryover-Linux-x86_64.tar.gz`. Its raw executable is `copyblip-linux-x86_64`; `Carryover-Linux-Source.tar.gz` contains the matching source snapshot, and `Carryover-Linux-SHA256SUMS.txt` lists checksums for these Linux assets. The original v0.4.0 tag still identifies the Mac/Windows release; the Linux source asset and release notes identify the Linux commit.
+The Linux x86_64 package is published as `Carryover-Linux-x86_64.tar.gz`. Its raw executable is `carryover-linux-x86_64` (`copyblip-linux-x86_64` up to 0.4.1); `Carryover-Linux-Source.tar.gz` contains the matching source snapshot, and `Carryover-Linux-SHA256SUMS.txt` lists checksums for these Linux assets. The original v0.4.0 tag still identifies the Mac/Windows release; the Linux source asset and release notes identify the Linux commit.
 
 The v0.4.0 signed manifest remains the original Mac/Windows manifest. Linux is available for manual installation, but is not advertised through that manifest. A future coordinated release must include Linux in a newly signed manifest to deliver automatic Linux updates. Do not modify or regenerate the current signature without the original release key.

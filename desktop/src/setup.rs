@@ -190,7 +190,7 @@ fn finish(
         #[cfg(not(target_os = "linux"))]
         install::install_in(&dir)?
     } else {
-        install::program()?
+        install::installed_program()?
     };
     if let Some(config) = &config {
         config.save(&dir, true)?;
@@ -202,6 +202,9 @@ fn finish(
     }
     #[cfg(not(target_os = "linux"))]
     install::start(&program, login)?;
+    if install {
+        install::remove_legacy();
+    }
     let link = Config::load(&dir)?.invite_link();
     Ok(json!({
         "newGroup": pair && !joining,

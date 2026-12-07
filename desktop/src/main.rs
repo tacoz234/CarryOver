@@ -449,7 +449,7 @@ fn main() -> Result<()> {
                     "Uninstall Carryover",
                     "Remove Carryover from this PC?
 
-This PC stays in your group, so                      installing Carryover again picks up where it left off.",
+This PC stays in your group, so installing Carryover again picks up where it left off.",
                     true,
                 );
                 if sure {

@@ -18,8 +18,14 @@ public struct Invite: Sendable, Equatable {
               let code = parts.queryItems?.first(where: { $0.name == "code" })?.value,
               let group = GroupKey(pairingCode: code) else { return nil }
         self.group = group
-        addresses = Array((parts.queryItems ?? []).filter { $0.name == "peer" }
-            .compactMap { $0.value.flatMap(Address.init(inviteEndpoint:)) }.prefix(16))
+        var peers: [Address] = []
+        for item in parts.queryItems ?? [] where item.name == "peer" {
+            // A repeated peer takes one slot, as on the desktop.
+            if let address = item.value.flatMap(Address.init(inviteEndpoint:)), !peers.contains(address) {
+                peers.append(address)
+            }
+        }
+        addresses = Array(peers.prefix(16))
     }
 }
 

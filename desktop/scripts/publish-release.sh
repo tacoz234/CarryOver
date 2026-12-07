@@ -53,8 +53,10 @@ if [ -z "$stage_only" ]; then
   [ -z "$(git status --porcelain)" ] || { echo "Commit or stash your changes first: the release is tagged at HEAD." >&2; exit 1; }
   git fetch --quiet origin "$commit" 2>/dev/null || { echo "Push $commit first: the release is tagged there." >&2; exit 1; }
   for repo in $repos; do
-    tagged=$(gh api "repos/$repo/commits/v$version" --jq .sha 2>/dev/null || true)
-    [ -z "$tagged" ] || [ "$tagged" = "$commit" ] || { echo "v$version in $repo already points at $tagged, not $commit." >&2; exit 1; }
+    # gh prints the error body on stdout when there's no such tag yet.
+    if tagged=$(gh api "repos/$repo/commits/v$version" --jq .sha 2>/dev/null); then
+      [ "$tagged" = "$commit" ] || { echo "v$version in $repo already points at $tagged, not $commit." >&2; exit 1; }
+    fi
   done
 fi
 cargo build --quiet --release

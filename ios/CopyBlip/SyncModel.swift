@@ -213,7 +213,8 @@ final class SyncModel {
         for address in worked + addresses where !merged.contains(address) {
             merged.append(address)
         }
-        addresses = Array(merged.prefix(8))
+        // As many as an invite carries.
+        addresses = Array(merged.prefix(16))
     }
 
     /// An invite opened from a link, waiting for the user to confirm.

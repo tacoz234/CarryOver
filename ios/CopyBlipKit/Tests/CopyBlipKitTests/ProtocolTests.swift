@@ -105,6 +105,16 @@ private func body(_ frame: Data) throws -> Data {
     #expect(Invite("https://example.com/join?code=\(group.pairingCode)") == nil)
 }
 
+@Test func invitePeersAreDedupedAndCappedLikeTheDesktop() {
+    let group = GroupKey(bytes: Data(repeating: 7, count: 32))
+    let repeated = Array(repeating: "&peer=100.64.0.2:47820", count: 3).joined()
+    let many = (1...20).map { "&peer=192.168.1.\($0):47820" }.joined()
+    let invite = Invite("carryover://join?code=\(group.pairingCode)\(repeated)&peer=8.8.8.8:47820\(many)")
+    #expect(invite?.addresses.first == Address(host: "100.64.0.2", port: 47820))
+    #expect(invite?.addresses.count == 16)
+    #expect(Set(invite?.addresses ?? []).count == 16)
+}
+
 @Test func hellosCarryPresenceAndOlderHellosStillDecode() throws {
     let old = try JSONDecoder().decode(Message.self, from: Data(#"{"t":"hello","device":"a","name":"Mac"}"#.utf8))
     #expect(old == .hello(device: "a", name: "Mac"))

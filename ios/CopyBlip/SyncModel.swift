@@ -651,11 +651,16 @@ final class SyncModel {
         sendsInFlight += 1
         let generation = self.generation
         Task {
-            if let text = await Self.text(from: provider) {
+            let text = await Self.text(from: provider)
+            let png = text == nil ? await Self.png(from: provider) : nil
+            // A group joined or left meanwhile gets nothing from the old one,
+            // and has already reset the count.
+            guard self.generation == generation else { return }
+            if let text {
                 send(.text(text), claimed: true)
-            } else if let png = await Self.png(from: provider) {
+            } else if let png {
                 send(.image(png), claimed: true)
-            } else if self.generation == generation {
+            } else {
                 sendsInFlight -= 1
                 status = .failed("Carryover couldn't read what you pasted, so nothing was sent.")
             }
@@ -711,7 +716,8 @@ final class SyncModel {
             // one, are marked handled, so they don't count.
             let copiedElsewhere = board.changeCount != changeCount && board.changeCount != self.handledChangeCount
             let takenHere = self.localTakes != localTakes
-            guard !copiedElsewhere, !takenHere else {
+            // A send in progress, as a paste still loading, is newer too.
+            guard !copiedElsewhere, !takenHere, self.sendsInFlight == 0 else {
                 // Kept in Recent, so it's a tap away.
                 self.lastClipID = received.id
                 self.record(.received, received.content, id: received.id, peers: [from], peerNames: [received.from])

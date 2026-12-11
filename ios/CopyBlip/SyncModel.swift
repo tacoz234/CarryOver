@@ -605,8 +605,11 @@ final class SyncModel {
         return board.image?.pngData().map(Content.image)
     }
 
-    func send(_ content: Content) {
-        guard let client else { return }
+    /// `claimed` is set by the paste button, which counted the send when tapped.
+    func send(_ content: Content, claimed: Bool = false) {
+        let generation = self.generation
+        let release = { @MainActor in if claimed, self.generation == generation { self.sendsInFlight -= 1 } }
+        guard let client else { return release() }
         // Marked handled only once it's out, so if no computer could be
         // reached, opening the app again sends it instead of skipping it.
         let changeCount = UIPasteboard.general.changeCount
@@ -614,12 +617,13 @@ final class SyncModel {
             // Not offered again each time the app opens.
             handledChangeCount = changeCount
             status = .failed("Invite links hold your group's key, so Carryover doesn't send them. Scan the QR code in Add a Device instead.")
-            return
+            return release()
         }
-        // What's being sent is newer than anything that arrived before.
-        tookClipboard()
-        sendsInFlight += 1
-        let generation = self.generation
+        if !claimed {
+            // What's being sent is newer than anything that arrived before.
+            tookClipboard()
+            sendsInFlight += 1
+        }
         run("Sending…", whenDone: { if self.generation == generation { self.sendsInFlight -= 1 } }) { stillCurrent in
             let (sent, addresses) = try await client.send(content)
             try stillCurrent()
@@ -641,13 +645,19 @@ final class SyncModel {
     /// For the paste button, which never shows the paste prompt.
     func send(pasted providers: [NSItemProvider]) {
         guard let provider = providers.first else { return }
-        // Newer than anything arriving while it loads.
+        // Counted as a send from the tap, so nothing arriving while it loads
+        // replaces it.
         tookClipboard()
+        sendsInFlight += 1
+        let generation = self.generation
         Task {
             if let text = await Self.text(from: provider) {
-                send(.text(text))
+                send(.text(text), claimed: true)
             } else if let png = await Self.png(from: provider) {
-                send(.image(png))
+                send(.image(png), claimed: true)
+            } else if self.generation == generation {
+                sendsInFlight -= 1
+                status = .failed("Carryover couldn't read what you pasted, so nothing was sent.")
             }
         }
     }
@@ -687,8 +697,9 @@ final class SyncModel {
             try stillCurrent()
             self.remember(addresses)
             self.saw(seen)
+            // A send waiting behind this shows its own status.
             guard let received = latest, received.id != self.lastClipID else {
-                return .upToDate
+                return self.sendsInFlight > 0 ? nil : .upToDate
             }
             let board = UIPasteboard.general
             // Presence is for the computer that answered. The history names
@@ -704,11 +715,8 @@ final class SyncModel {
                 // Kept in Recent, so it's a tap away.
                 self.lastClipID = received.id
                 self.record(.received, received.content, id: received.id, peers: [from], peerNames: [received.from])
-                if copiedElsewhere {
-                    return .failed("You copied something while this was arriving, so it's in Recent instead of on your clipboard.")
-                }
-                // A send waiting behind this shows its own status.
-                return self.sendsInFlight > 0 ? nil : .upToDate
+                if self.sendsInFlight > 0 { return nil }
+                return .failed("You copied something while this was arriving, so it's in Recent instead of on your clipboard.")
             }
             return self.write(received, order: order)
         }

@@ -436,6 +436,7 @@ final class SyncModel {
             return
         }
         handledChangeCount = board.changeCount
+        tookClipboard()
         markAppWrite()
     }
 
@@ -443,6 +444,7 @@ final class SyncModel {
     func copyWithoutSending(_ text: String) {
         UIPasteboard.general.string = text
         handledChangeCount = UIPasteboard.general.changeCount
+        tookClipboard()
         markAppWrite()
     }
 
@@ -505,11 +507,17 @@ final class SyncModel {
             // After any sync in progress, so this phone's own sends are known.
             while let running = self?.running { await running.value }
             guard let self, session == self.watchSession else { return }
-            self.apply(received, newest: !duringSend && order > self.onClipboard)
+            self.apply(received, order: order, newest: !duringSend && order > self.onClipboard)
         }
     }
 
-    private func apply(_ received: Received, newest: Bool) {
+    /// Something newer than any clip that arrived so far went on the clipboard.
+    private func tookClipboard() {
+        arrivals += 1
+        onClipboard = arrivals
+    }
+
+    private func apply(_ received: Received, order: Int, newest: Bool) {
         guard received.id != lastClipID, !history.contains(where: { $0.id == received.id }) else { return }
         let board = UIPasteboard.general
         // A copy made here that isn't shared yet is newer, so it stays.
@@ -521,11 +529,11 @@ final class SyncModel {
             }
             return
         }
-        status = write(received)
+        status = write(received, order: order)
     }
 
-    /// Puts a received clip on the clipboard.
-    private func write(_ received: Received) -> Status {
+    /// Puts a received clip on the clipboard. `order` is when it arrived.
+    private func write(_ received: Received, order: Int) -> Status {
         let board = UIPasteboard.general
         switch received.content {
         case let .text(text): board.string = text
@@ -533,8 +541,7 @@ final class SyncModel {
         }
         lastClipID = received.id
         handledChangeCount = board.changeCount
-        arrivals += 1
-        onClipboard = arrivals
+        onClipboard = order
         markAppWrite()
         record(.received, received.content, id: received.id, peers: [(device: received.viaDevice, name: received.via)], peerNames: [received.from])
         return .received(Self.preview(received.content), from: received.from, device: received.fromDevice ?? received.from)
@@ -606,14 +613,14 @@ final class SyncModel {
             return
         }
         // What's being sent is newer than anything that arrived before.
-        arrivals += 1
-        onClipboard = arrivals
+        tookClipboard()
         sendsInFlight += 1
         let generation = self.generation
         run("Sending…", whenDone: { if self.generation == generation { self.sendsInFlight -= 1 } }) { stillCurrent in
             let (sent, addresses) = try await client.send(content)
             try stillCurrent()
-            self.handledChangeCount = changeCount
+            // Unless something else went on the clipboard meanwhile, which set it.
+            if UIPasteboard.general.changeCount == changeCount { self.handledChangeCount = changeCount }
             self.remember(addresses)
             self.saw(sent.seen)
             self.lastClipID = sent.id
@@ -667,6 +674,8 @@ final class SyncModel {
         // A copy made while this runs, as in another app beside Carryover in
         // Split View, is newer than anything fetched and isn't replaced.
         let changeCount = UIPasteboard.general.changeCount
+        // A send started meanwhile is newer than anything fetched, too.
+        let onClipboard = self.onClipboard
         run("Checking your devices…") { stillCurrent in
             let (latest, addresses, seen) = try await client.latest()
             try stillCurrent()
@@ -679,13 +688,15 @@ final class SyncModel {
             // Presence is for the computer that answered. The history names
             // whoever copied it.
             let from = (device: received.viaDevice, name: received.via)
-            guard board.changeCount == changeCount else {
+            self.arrivals += 1
+            let order = self.arrivals
+            guard board.changeCount == changeCount, self.onClipboard == onClipboard else {
                 // Kept in Recent, so it's a tap away.
                 self.lastClipID = received.id
                 self.record(.received, received.content, id: received.id, peers: [from], peerNames: [received.from])
                 return .failed("You copied something while this was arriving, so it's in Recent instead of on your clipboard.")
             }
-            return self.write(received)
+            return self.write(received, order: order)
         }
     }
 

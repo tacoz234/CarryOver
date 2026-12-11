@@ -255,13 +255,7 @@ public struct SyncClient: Sendable {
         let found = await searched
         // Bonjour names each computer by its device ID, so ones already
         // reached at a remembered address aren't connected to twice.
-        // Nor are ones that connected there and then stalled, which would
-        // only stall again. One whose connection failed otherwise, as a VPN
-        // address can, is tried again on the local network.
         let reachedDevices = Set(attempt.reached.map(\.device))
-            .union(attempt.rememberedFailures.compactMap { failure in
-                (failure as? FailedAfterConnecting).flatMap { ($0.error as? ConnectionError) == .timedOut ? $0.device : nil }
-            })
         let fresh = found.filter { endpoint in
             guard case let .service(name, _, _, _) = endpoint else { return true }
             return !reachedDevices.contains(name)
@@ -289,7 +283,7 @@ public struct SyncClient: Sendable {
                         let value = try await body(peer)
                         return .success(Reached(value: value, name: peer.peerName, device: peer.peerDevice, address: peer.address, reported: peer.reported))
                     } catch {
-                        return .failure(peer.peerDevice.isEmpty ? error : FailedAfterConnecting(device: peer.peerDevice, error: error))
+                        return .failure(peer.peerDevice.isEmpty ? error : FailedAfterConnecting(error: error))
                     }
                 }
             }
@@ -314,7 +308,6 @@ public struct SyncClient: Sendable {
 
 /// A computer that answered the handshake, then failed, as by stalling.
 struct FailedAfterConnecting: Error {
-    let device: String
     let error: Error
 }
 

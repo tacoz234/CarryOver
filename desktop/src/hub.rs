@@ -473,7 +473,10 @@ impl Hub {
     pub fn copy_again(&self, id: &str) -> Result<()> {
         let content = self.history.lock().unwrap().content(id)?;
         // Marked as already shared, so the watcher doesn't send it.
-        self.state.lock().unwrap().last_hash = Some(content.digest());
+        let mut state = self.state.lock().unwrap();
+        state.last_hash = Some(content.digest());
+        state.unwritten = None;
+        drop(state);
         self.clipboard.write(&content)
     }
 

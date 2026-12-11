@@ -80,6 +80,7 @@ struct DesktopInteropTests {
         let (before, _) = try await setup.client(ports: [setup.ports[0]]).send(.text("before \(UUID())"))
         let clips = WatchedClips()
         let watching = Task { await setup.client(ports: [setup.ports[0]]).watch { await clips.add($0.id) } }
+        defer { watching.cancel() }
         try await Task.sleep(for: .seconds(50))
         let (after, _) = try await setup.client(ports: [setup.ports.last!]).send(.text("after \(UUID())"))
         try await Task.sleep(for: .seconds(1))

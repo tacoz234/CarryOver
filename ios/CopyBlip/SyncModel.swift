@@ -358,6 +358,7 @@ final class SyncModel {
         generation += 1
         running?.cancel()
         running = nil
+        sendsInFlight = 0
         stopWatching()
         online = nil
         localConnectionVerified = false
@@ -446,6 +447,7 @@ final class SyncModel {
     }
 
     func appClosed() {
+        isOpen = false
         syncedSinceOpen = false
         stopWatching()
     }
@@ -453,61 +455,66 @@ final class SyncModel {
     /// Stays connected to the computers while the app is open, so a copy
     /// made on one shows up here without opening the app again.
     private var watching: Task<Void, Never>?
+    /// Changes when watching stops, so clips from before then are dropped.
+    private var watchSession = 0
+    private var isOpen = false
     /// Clips that arrived, applied one at a time after any sync in progress.
     private var applying: Task<Void, Never>?
-    /// Sends started, and sends not finished yet, so a clip that arrived
-    /// before or during one is known to be older than it.
-    private var sendsStarted = 0
+    /// Counts clips as they come in, pushed or fetched, and sends as they
+    /// start. Only something newer than what's on the clipboard replaces it.
+    private var arrivals = 0
+    private var onClipboard = 0
+    /// Sends for this group not finished yet. A clip that arrives during
+    /// one is older than it, or is the send coming back.
     private var sendsInFlight = 0
 
     private func startWatching() {
-        guard watching == nil, group != nil, !needsOnboarding, !showingSetup, !permissionChecklistVisible, !checkingPaste else { return }
+        guard isOpen, watching == nil, group != nil, !needsOnboarding, !showingSetup, !permissionChecklistVisible, !checkingPaste else { return }
         let generation = self.generation
+        let session = watchSession
         let opening = running
         watching = Task { [weak self] in
-            // After the sync the app starts on opening, so a copy this phone
-            // is sending isn't replaced by the clip it's replacing, and with
-            // the addresses that sync found.
+            // After the sync the app starts on opening, with the addresses it found.
             await opening?.value
             guard let client = self?.client, self?.generation == generation, !Task.isCancelled else { return }
             await client.watch { [weak self] clip in
-                await self?.arrived(clip, generation: generation)
+                await self?.arrived(clip, session: session)
             }
         }
     }
 
     private func stopWatching() {
+        watchSession += 1
         watching?.cancel()
         watching = nil
-        applying?.cancel()
         applying = nil
     }
 
     /// A clip a computer passed on while the app was open. Returns right
     /// away, so the connection keeps being read while a sync runs.
-    private func arrived(_ received: Received, generation: Int) {
+    private func arrived(_ received: Received, session: Int) {
         // Computers pass this phone's own sends back, even one that failed
         // after a computer got it.
-        guard generation == self.generation, received.fromDevice != device else { return }
-        // A clip that arrived during or before a send is older than it.
-        let olderThanASend = sendsInFlight > 0
-        let sends = sendsStarted
+        guard session == watchSession, received.fromDevice != device else { return }
+        arrivals += 1
+        let order = arrivals
+        let duringSend = sendsInFlight > 0
         let previous = applying
         applying = Task { [weak self] in
             await previous?.value
             // After any sync in progress, so this phone's own sends are known.
             while let running = self?.running { await running.value }
-            guard let self, self.generation == generation, !Task.isCancelled else { return }
-            self.apply(received, olderThanASend: olderThanASend || self.sendsStarted != sends)
+            guard let self, session == self.watchSession else { return }
+            self.apply(received, newest: !duringSend && order > self.onClipboard)
         }
     }
 
-    private func apply(_ received: Received, olderThanASend: Bool) {
+    private func apply(_ received: Received, newest: Bool) {
         guard received.id != lastClipID, !history.contains(where: { $0.id == received.id }) else { return }
         let board = UIPasteboard.general
         // A copy made here that isn't shared yet is newer, so it stays.
         let unshared = board.changeCount != handledChangeCount && (board.hasStrings || board.hasImages)
-        guard !olderThanASend, !unshared, !checkingPaste else {
+        guard newest, !unshared, !checkingPaste else {
             record(.received, received.content, id: received.id, peers: [(device: received.viaDevice, name: received.via)], peerNames: [received.from])
             if unshared {
                 status = .failed("\(received.from) shared something, but you have a copy here that isn't shared yet, so it's in Recent instead of on your clipboard.")
@@ -526,6 +533,8 @@ final class SyncModel {
         }
         lastClipID = received.id
         handledChangeCount = board.changeCount
+        arrivals += 1
+        onClipboard = arrivals
         markAppWrite()
         record(.received, received.content, id: received.id, peers: [(device: received.viaDevice, name: received.via)], peerNames: [received.from])
         return .received(Self.preview(received.content), from: received.from, device: received.fromDevice ?? received.from)
@@ -534,6 +543,7 @@ final class SyncModel {
     /// Sends the clipboard if it changed since last time, otherwise fetches the
     /// latest clip from the other devices.
     func appOpened() {
+        isOpen = true
         guard !permissionChecklistVisible, !checkingPaste, !needsOnboarding, group != nil, !showingSetup else { return }
         // After the sync below has started, so it waits for it. Not if the
         // setup guide opens instead.
@@ -595,9 +605,12 @@ final class SyncModel {
             status = .failed("Invite links hold your group's key, so Carryover doesn't send them. Scan the QR code in Add a Device instead.")
             return
         }
-        sendsStarted += 1
+        // What's being sent is newer than anything that arrived before.
+        arrivals += 1
+        onClipboard = arrivals
         sendsInFlight += 1
-        run("Sending…", whenDone: { self.sendsInFlight -= 1 }) { stillCurrent in
+        let generation = self.generation
+        run("Sending…", whenDone: { if self.generation == generation { self.sendsInFlight -= 1 } }) { stillCurrent in
             let (sent, addresses) = try await client.send(content)
             try stillCurrent()
             self.handledChangeCount = changeCount

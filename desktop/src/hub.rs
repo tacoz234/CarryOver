@@ -473,11 +473,15 @@ impl Hub {
     pub fn copy_again(&self, id: &str) -> Result<()> {
         let content = self.history.lock().unwrap().content(id)?;
         // Marked as already shared, so the watcher doesn't send it.
+        let digest = content.digest();
+        self.state.lock().unwrap().last_hash = Some(digest);
+        let result = self.clipboard.write(&content);
+        // Receiving it again still writes it if this didn't.
         let mut state = self.state.lock().unwrap();
-        state.last_hash = Some(content.digest());
-        state.unwritten = None;
-        drop(state);
-        self.clipboard.write(&content)
+        if state.last_hash == Some(digest) {
+            state.unwritten = result.is_err().then_some(digest);
+        }
+        result
     }
 
     /// Removes one clip from the history, and drops it from `last_clip` if it

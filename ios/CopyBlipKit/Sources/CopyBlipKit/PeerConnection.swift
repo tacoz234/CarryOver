@@ -67,10 +67,15 @@ public final class PeerConnection: @unchecked Sendable {
 
     /// Next message other than a keepalive ping. Device lists are kept in
     /// `reported` rather than returned.
-    /// Frames longer than `limit` end the connection.
-    public func receive(limit: Int = maxFrame) async throws -> Message {
+    /// Frames longer than `limit` end the connection, and so does nothing at
+    /// all arriving, not even a ping, for `idle`.
+    public func receive(limit: Int = maxFrame, idle: Duration? = nil) async throws -> Message {
         while true {
-            let message = try await nextMessage(limit: limit)
+            let message = if let idle {
+                try await withTimeout(idle) { [self] in try await nextMessage(limit: limit) }
+            } else {
+                try await nextMessage(limit: limit)
+            }
             switch message {
             case .ping, .unknown: continue
             case let .devices(devices): reported = Presence.fitting(devices)

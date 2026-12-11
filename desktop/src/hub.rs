@@ -722,6 +722,12 @@ impl Hub {
         eprintln!("received {}", content.describe());
         if let Err(error) = self.clipboard.write(&content) {
             eprintln!("could not write clipboard: {error:#}");
+            // It isn't on this clipboard, so sending it again tries again
+            // instead of being skipped as already here.
+            let mut state = self.state.lock().unwrap();
+            if state.last_hash == Some(digest) {
+                state.last_hash = None;
+            }
         }
     }
 
@@ -1079,6 +1085,40 @@ mod tests {
             assert_eq!(clipboard.current().as_deref(), Some(id));
             assert!(matches!(forwarded.try_recv(), Ok(Message::Clip { id: got, .. }) if got == id));
         }
+    }
+
+    /// Fails the first write, like Windows when another app holds the clipboard.
+    #[derive(Default)]
+    struct BusyOnceClipboard {
+        inner: MemoryClipboard,
+        failed: AtomicBool,
+    }
+
+    impl Clipboard for BusyOnceClipboard {
+        fn change_token(&self) -> u64 {
+            self.inner.change_token()
+        }
+        fn read(&self) -> Result<Option<Content>> {
+            self.inner.read()
+        }
+        fn write(&self, content: &Content) -> Result<()> {
+            if !self.failed.swap(true, Ordering::Relaxed) {
+                bail!("clipboard is busy");
+            }
+            self.inner.write(content)
+        }
+    }
+
+    #[test]
+    fn a_clip_that_could_not_be_written_is_written_when_sent_again() {
+        let clipboard = Arc::new(BusyOnceClipboard::default());
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard.clone());
+        let text = || Content::Text("from the phone".into());
+        hub.remote_clip(2, "a1".into(), text(), None);
+        assert_eq!(clipboard.inner.current(), None);
+        // The phone sends it again with a new ID.
+        hub.remote_clip(2, "a2".into(), text(), None);
+        assert_eq!(clipboard.inner.current().as_deref(), Some("from the phone"));
     }
 
     fn hub_with_peer() -> (Arc<Hub>, mpsc::Receiver<Message>) {

@@ -89,12 +89,30 @@ public final class PeerConnection: @unchecked Sendable {
 
     /// Sends anything queued, then closes.
     public func finish() async {
-        try? await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
-            connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
-                if let error { done.resume(throwing: error) } else { done.resume() }
-            })
+        try? await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+                connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
+                    if let error { done.resume(throwing: error) } else { done.resume() }
+                })
+            }
+            // Waits for the computer to hang up too. It only does once it has
+            // read everything sent, so closing now can't cut a clip short, and
+            // what it sent meanwhile is read, so closing doesn't reset the
+            // connection under a clip it hasn't read yet.
+            while try await drain() {}
+        } onCancel: { [connection] in
+            connection.cancel()
         }
         close()
+    }
+
+    /// Reads and drops whatever arrives. False once the peer has hung up.
+    private func drain() async throws -> Bool {
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Bool, Error>) in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { _, _, isComplete, error in
+                if let error { done.resume(throwing: error) } else { done.resume(returning: !isComplete) }
+            }
+        }
     }
 
     public func close() {
@@ -102,29 +120,37 @@ public final class PeerConnection: @unchecked Sendable {
     }
 
     private func waitUntilReady() async throws {
-        let once = Once()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
-                connection.stateUpdateHandler = { state in
-                    switch state {
-                    case .ready: once.run { ready.resume() }
-                    case let .failed(error), let .waiting(error): once.run { ready.resume(throwing: error) }
-                    case .cancelled: once.run { ready.resume(throwing: ConnectionError.closed) }
-                    default: break
-                    }
-                }
-                connection.start(queue: queue)
+        let ready = Outcome()
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready: ready.settle(.success(()))
+            case let .failed(error), let .waiting(error): ready.settle(.failure(error))
+            case .cancelled: ready.settle(.failure(ConnectionError.closed))
+            default: break
             }
+        }
+        try await withTaskCancellationHandler {
+            connection.start(queue: queue)
+            try await ready.value()
         } onCancel: { [connection] in
+            // Settled here too: a connection cancelled before it started
+            // never reports that it was.
+            ready.settle(.failure(CancellationError()))
             connection.cancel()
         }
     }
 
     private func write(_ data: Data) async throws {
-        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
-            connection.send(content: data, completion: .contentProcessed { error in
-                if let error { done.resume(throwing: error) } else { done.resume() }
-            })
+        // Cancelling the connection fails the send, so a stalled transfer
+        // gives up when its sync times out instead of waiting forever.
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+                connection.send(content: data, completion: .contentProcessed { error in
+                    if let error { done.resume(throwing: error) } else { done.resume() }
+                })
+            }
+        } onCancel: { [connection] in
+            connection.cancel()
         }
     }
 
@@ -194,16 +220,33 @@ func withTimeout<T: Sendable>(_ limit: Duration, _ body: @escaping @Sendable () 
     }
 }
 
-/// Guards a continuation that several callbacks may try to resume.
-final class Once: @unchecked Sendable {
+/// The first result reported, for a caller that may start waiting before or
+/// after it arrives. Later results are ignored.
+final class Outcome: @unchecked Sendable {
     private let lock = NSLock()
-    private var done = false
+    private var result: Result<Void, Error>?
+    private var waiting: CheckedContinuation<Void, Error>?
 
-    func run(_ action: () -> Void) {
+    func settle(_ outcome: Result<Void, Error>) {
         lock.lock()
-        let first = !done
-        done = true
+        guard result == nil else { lock.unlock(); return }
+        result = outcome
+        let waiter = waiting
+        waiting = nil
         lock.unlock()
-        if first { action() }
+        waiter?.resume(with: outcome)
+    }
+
+    func value() async throws {
+        try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            if let result {
+                lock.unlock()
+                waiter.resume(with: result)
+            } else {
+                waiting = waiter
+                lock.unlock()
+            }
+        }
     }
 }

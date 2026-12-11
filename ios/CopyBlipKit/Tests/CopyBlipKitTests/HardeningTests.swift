@@ -9,24 +9,24 @@ private final class FakeDesktop: @unchecked Sendable {
     let listener: NWListener
     let port: UInt16
 
-    init(group: GroupKey, replies: [Message]) async throws {
+    /// `hangsUp: false` never reads past the handshake or closes, like a
+    /// computer that stopped responding partway through.
+    init(group: GroupKey, replies: [Message], hangsUp: Bool = true) async throws {
         listener = try NWListener(using: .tcp, on: .any)
         listener.newConnectionHandler = { connection in
             connection.start(queue: .global())
-            Task { try? await Self.serve(connection, group: group, replies: replies) }
+            Task { try? await Self.serve(connection, group: group, replies: replies, hangsUp: hangsUp) }
         }
-        let once = Once()
-        let listener = listener
-        try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
-            listener.stateUpdateHandler = { state in
-                switch state {
-                case .ready: once.run { ready.resume() }
-                case let .failed(error): once.run { ready.resume(throwing: error) }
-                default: break
-                }
+        let ready = Outcome()
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready: ready.settle(.success(()))
+            case let .failed(error): ready.settle(.failure(error))
+            default: break
             }
-            listener.start(queue: .global())
         }
+        listener.start(queue: .global())
+        try await ready.value()
         port = listener.port!.rawValue
     }
 
@@ -34,12 +34,13 @@ private final class FakeDesktop: @unchecked Sendable {
 
     var endpoint: NWEndpoint { .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!) }
 
-    private static func serve(_ connection: NWConnection, group: GroupKey, replies: [Message]) async throws {
+    private static func serve(_ connection: NWConnection, group: GroupKey, replies: [Message], hangsUp: Bool) async throws {
         let theirs = try await receive(connection, Handshake.helloLength)
         let nonce = Handshake.newNonce()
         try await send(connection, Handshake.hello(nonce: nonce))
         var (sealer, _) = try Handshake.keys(group: group, ourNonce: nonce, peerHello: theirs, role: .responder)
         for reply in replies { try await send(connection, try sealer.seal(reply)) }
+        guard hangsUp else { return }
         // Held open until the phone hangs up.
         while await drain(connection) {}
         connection.cancel()
@@ -118,6 +119,23 @@ private func phone(found: [NWEndpoint] = [], remembered: [Address] = []) -> Sync
     #expect(seen.reached.allSatisfy { $0.utf8.count <= maxDeviceNameBytes })
     let unnamed = try await FakeDesktop(group: group, replies: [.hello(device: long, name: "Mac")])
     await #expect(throws: SyncError.unreachable) { try await phone(found: [unnamed.endpoint]).connect() }
+}
+
+@Test func aStalledSendGivesUpWhenCancelled() async throws {
+    let stuck = try await FakeDesktop(group: group, replies: [desktopHello], hangsUp: false)
+    let client = phone(found: [stuck.endpoint])
+    let sending = Task { try await client.send(.text("hello")) }
+    try await Task.sleep(for: .seconds(1))
+    let cancelled = ContinuousClock.now
+    sending.cancel()
+    _ = await sending.result
+    #expect(ContinuousClock.now - cancelled < .seconds(2))
+}
+
+@Test func sendingWaitsForTheComputerToHangUp() async throws {
+    let desktop = try await FakeDesktop(group: group, replies: [desktopHello])
+    let (sent, _) = try await phone(found: [desktop.endpoint]).send(.text("hello"))
+    #expect(sent.to == ["Mac"])
 }
 
 @Test func outOfRangeLastSeenNeverTraps() throws {

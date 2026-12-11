@@ -143,7 +143,7 @@ public struct SyncClient: Sendable {
     /// clipboard contents. Used to check pairing independently from syncing.
     public func connect() async throws -> (Seen, [Address]) {
         let reached = try await reach { peer in
-            await peer.finish()
+            try await withTimeout(.seconds(5)) { await peer.finish() }
             return true
         }
         return (Seen(reached), reached.compactMap(\.address))
@@ -159,8 +159,12 @@ public struct SyncClient: Sendable {
         // arrives from more than one direction.
         let clip = content.message(id: id, from: Origin(device: device, name: clippedDeviceName(name)))
         let reached = try await reach { peer in
-            try await peer.send(clip)
-            await peer.finish()
+            // A transfer that stalls, as when Wi-Fi drops partway through an
+            // image, fails rather than holding up every sync after it.
+            try await withTimeout(.seconds(30)) {
+                try await peer.send(clip)
+                await peer.finish()
+            }
             return true
         }
         let seen = Seen(reached)

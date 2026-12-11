@@ -121,15 +121,19 @@ private func phone(found: [NWEndpoint] = [], remembered: [Address] = []) -> Sync
     await #expect(throws: SyncError.unreachable) { try await phone(found: [unnamed.endpoint]).connect() }
 }
 
-@Test func aStalledSendGivesUpWhenCancelled() async throws {
+/// A computer that stops reading, before or after the clip, holds a send
+/// until it's cancelled, and the send then fails rather than counting it.
+@Test(arguments: [Content.text("hello"), .image(Data(count: maxImage))])
+func aStalledSendGivesUpWhenCancelled(content: Content) async throws {
     let stuck = try await FakeDesktop(group: group, replies: [desktopHello], hangsUp: false)
     let client = phone(found: [stuck.endpoint])
-    let sending = Task { try await client.send(.text("hello")) }
+    let sending = Task { try await client.send(content) }
     try await Task.sleep(for: .seconds(1))
     let cancelled = ContinuousClock.now
     sending.cancel()
-    _ = await sending.result
+    let result = await sending.result
     #expect(ContinuousClock.now - cancelled < .seconds(2))
+    #expect(throws: (any Error).self) { try result.get() }
 }
 
 @Test func sendingWaitsForTheComputerToHangUp() async throws {

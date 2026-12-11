@@ -88,8 +88,11 @@ public final class PeerConnection: @unchecked Sendable {
     }
 
     /// Sends anything queued, then closes.
-    public func finish() async {
-        try? await withTaskCancellationHandler {
+    /// Throws if the connection fails first, as then the computer may not
+    /// have read everything.
+    public func finish() async throws {
+        defer { close() }
+        try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
                 connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
                     if let error { done.resume(throwing: error) } else { done.resume() }
@@ -103,7 +106,6 @@ public final class PeerConnection: @unchecked Sendable {
         } onCancel: { [connection] in
             connection.cancel()
         }
-        close()
     }
 
     /// Reads and drops whatever arrives. False once the peer has hung up.

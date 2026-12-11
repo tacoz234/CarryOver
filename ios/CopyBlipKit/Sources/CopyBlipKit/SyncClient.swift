@@ -143,7 +143,9 @@ public struct SyncClient: Sendable {
     /// clipboard contents. Used to check pairing independently from syncing.
     public func connect() async throws -> (Seen, [Address]) {
         let reached = try await reach { peer in
-            try await withTimeout(.seconds(5)) { await peer.finish() }
+            // The handshake already proved it's reachable, so a slow hang-up
+            // doesn't count against it.
+            try? await withTimeout(.seconds(5)) { try await peer.finish() }
             return true
         }
         return (Seen(reached), reached.compactMap(\.address))
@@ -160,10 +162,11 @@ public struct SyncClient: Sendable {
         let clip = content.message(id: id, from: Origin(device: device, name: clippedDeviceName(name)))
         let reached = try await reach { peer in
             // A transfer that stalls, as when Wi-Fi drops partway through an
-            // image, fails rather than holding up every sync after it.
-            try await withTimeout(.seconds(30)) {
+            // image, fails rather than holding up every sync after it. Large
+            // images get longer, about 4 Mbps at the most, for slow Wi-Fi.
+            try await withTimeout(.seconds(30 + content.byteCount / 500_000)) {
                 try await peer.send(clip)
-                await peer.finish()
+                try await peer.finish()
             }
             return true
         }
@@ -175,7 +178,7 @@ public struct SyncClient: Sendable {
     /// yet. Also returns the addresses that worked, and who's online.
     public func latest(wait: Duration = .seconds(2)) async throws -> (Received?, [Address], Seen) {
         let reached = try await reach(stopWhen: { $0 != nil }) { peer -> Received? in
-            try await peer.send(.latest)
+            try await withTimeout(wait) { try await peer.send(.latest) }
             // No reply means the device hasn't seen a copy yet.
             // Held to the same limits as sending, and invite links are never
             // taken in, as on the desktop.
@@ -250,7 +253,10 @@ public struct SyncClient: Sendable {
         let found = await searched
         // Bonjour names each computer by its device ID, so ones already
         // reached at a remembered address aren't connected to twice.
+        // Nor are ones that connected there and then stalled, which would
+        // only stall again.
         let reachedDevices = Set(attempt.reached.map(\.device))
+            .union(attempt.rememberedFailures.compactMap { ($0 as? FailedAfterConnecting)?.device })
         let fresh = found.filter { endpoint in
             guard case let .service(name, _, _, _) = endpoint else { return true }
             return !reachedDevices.contains(name)
@@ -278,7 +284,7 @@ public struct SyncClient: Sendable {
                         let value = try await body(peer)
                         return .success(Reached(value: value, name: peer.peerName, device: peer.peerDevice, address: peer.address, reported: peer.reported))
                     } catch {
-                        return .failure(error)
+                        return .failure(peer.peerDevice.isEmpty ? error : FailedAfterConnecting(device: peer.peerDevice, error: error))
                     }
                 }
             }
@@ -299,6 +305,12 @@ public struct SyncClient: Sendable {
             return (reached, failed)
         }
     }
+}
+
+/// A computer that answered the handshake, then failed, as by stalling.
+struct FailedAfterConnecting: Error {
+    let device: String
+    let error: Error
 }
 
 public enum SyncError: Error, Equatable {

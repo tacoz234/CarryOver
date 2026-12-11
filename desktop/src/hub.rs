@@ -720,12 +720,15 @@ impl Hub {
             .unwrap()
             .add(Direction::Received, Some(from), &id, &content);
         eprintln!("received {}", content.describe());
+        let before = self.clipboard.change_token();
         if let Err(error) = self.clipboard.write(&content) {
             eprintln!("could not write clipboard: {error:#}");
-            // It isn't on this clipboard, so sending it again tries again
-            // instead of being skipped as already here.
+            // Nothing reached the clipboard, as when another app held it on
+            // Windows, so sending it again tries again instead of being
+            // skipped as already here. A write that got partway changed the
+            // clipboard, and clearing then would send its part back out.
             let mut state = self.state.lock().unwrap();
-            if state.last_hash == Some(digest) {
+            if state.last_hash == Some(digest) && self.clipboard.change_token() == before {
                 state.last_hash = None;
             }
         }
@@ -1107,6 +1110,45 @@ mod tests {
             }
             self.inner.write(content)
         }
+    }
+
+    /// Changes the clipboard, then fails, like Windows putting the PNG of an
+    /// image but not its bitmap.
+    #[derive(Default)]
+    struct PartialClipboard(MemoryClipboard);
+
+    impl Clipboard for PartialClipboard {
+        fn change_token(&self) -> u64 {
+            self.0.change_token()
+        }
+        fn read(&self) -> Result<Option<Content>> {
+            self.0.read()
+        }
+        fn write(&self, content: &Content) -> Result<()> {
+            self.0.write(content)?;
+            bail!("couldn't put the bitmap");
+        }
+    }
+
+    #[test]
+    fn a_partly_written_clip_is_not_sent_back_out() {
+        let clipboard = Arc::new(PartialClipboard::default());
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard);
+        let (sender, peer) = mpsc::channel();
+        hub.state.lock().unwrap().peers.insert(
+            3,
+            Peer {
+                device: "c".into(),
+                name: "C".into(),
+                sender,
+                reported: Vec::new(),
+            },
+        );
+        hub.remote_clip(2, "a1".into(), Content::Text("from the phone".into()), None);
+        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a1"));
+        // What the watcher does when it sees the clipboard changed.
+        hub.local_change();
+        assert!(peer.try_recv().is_err());
     }
 
     #[test]

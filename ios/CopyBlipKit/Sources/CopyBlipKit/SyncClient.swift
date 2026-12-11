@@ -246,7 +246,9 @@ public struct SyncClient: Sendable {
             // Short timeout, because a stale address shouldn't delay the search.
             let targets = remembered.compactMap(\.endpoint)
             (attempt.reached, attempt.rememberedFailures) = await each(targets, timeout: .milliseconds(1500), stopWhen: stopWhen, body)
+            // One that answered and then failed was found, too.
             attempt.foundAny = !attempt.reached.isEmpty
+                || attempt.rememberedFailures.contains { $0 is FailedAfterConnecting }
             // Fetching needs only one answer. Returning cancels the search.
             if Task.isCancelled || attempt.reached.contains(where: { stopWhen($0.value) }) { return attempt }
         }
@@ -254,9 +256,12 @@ public struct SyncClient: Sendable {
         // Bonjour names each computer by its device ID, so ones already
         // reached at a remembered address aren't connected to twice.
         // Nor are ones that connected there and then stalled, which would
-        // only stall again.
+        // only stall again. One whose connection failed otherwise, as a VPN
+        // address can, is tried again on the local network.
         let reachedDevices = Set(attempt.reached.map(\.device))
-            .union(attempt.rememberedFailures.compactMap { ($0 as? FailedAfterConnecting)?.device })
+            .union(attempt.rememberedFailures.compactMap { failure in
+                (failure as? FailedAfterConnecting).flatMap { ($0.error as? ConnectionError) == .timedOut ? $0.device : nil }
+            })
         let fresh = found.filter { endpoint in
             guard case let .service(name, _, _, _) = endpoint else { return true }
             return !reachedDevices.contains(name)

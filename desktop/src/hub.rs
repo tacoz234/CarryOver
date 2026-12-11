@@ -100,6 +100,10 @@ struct State {
     /// The clipboard contents we last sent or applied, so applying a clip
     /// doesn't look like a new copy to the watcher.
     last_hash: Option<Hash>,
+    /// A received clip that couldn't be written to the clipboard. It stays
+    /// `last_hash`, so whatever part of it did land isn't sent back out as a
+    /// new copy, but receiving it again writes it again.
+    unwritten: Option<Hash>,
     /// Answers `Latest` requests.
     last_clip: Option<Message>,
     peers: HashMap<u64, Peer>,
@@ -639,6 +643,7 @@ impl Hub {
             return;
         }
         state.last_hash = Some(digest);
+        state.unwritten = None;
         if matches!(&content, Content::Text(text) if is_invite_link(text)) {
             return;
         }
@@ -704,12 +709,13 @@ impl Hub {
         // looping, and devices that already have it don't rewrite it.
         state.broadcast(&message, Some(connection));
         state.last_clip = Some(message);
-        if state.last_hash == Some(digest) {
+        if state.last_hash == Some(digest) && state.unwritten != Some(digest) {
             // Already on this clipboard, e.g. the phone sending back something
             // it got through Universal Clipboard.
             return;
         }
         state.last_hash = Some(digest);
+        state.unwritten = None;
         state.last_activity = Some(Activity {
             description: format!("Received {} from {from}", content.kind()),
             at: Instant::now(),
@@ -720,16 +726,12 @@ impl Hub {
             .unwrap()
             .add(Direction::Received, Some(from), &id, &content);
         eprintln!("received {}", content.describe());
-        let before = self.clipboard.change_token();
         if let Err(error) = self.clipboard.write(&content) {
             eprintln!("could not write clipboard: {error:#}");
-            // Nothing reached the clipboard, as when another app held it on
-            // Windows, so sending it again tries again instead of being
-            // skipped as already here. A write that got partway changed the
-            // clipboard, and clearing then would send its part back out.
+            // As when another app held the clipboard on Windows.
             let mut state = self.state.lock().unwrap();
-            if state.last_hash == Some(digest) && self.clipboard.change_token() == before {
-                state.last_hash = None;
+            if state.last_hash == Some(digest) {
+                state.unwritten = Some(digest);
             }
         }
     }
@@ -1133,7 +1135,7 @@ mod tests {
     #[test]
     fn a_partly_written_clip_is_not_sent_back_out() {
         let clipboard = Arc::new(PartialClipboard::default());
-        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard);
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard.clone());
         let (sender, peer) = mpsc::channel();
         hub.state.lock().unwrap().peers.insert(
             3,
@@ -1149,6 +1151,10 @@ mod tests {
         // What the watcher does when it sees the clipboard changed.
         hub.local_change();
         assert!(peer.try_recv().is_err());
+        // Sent again, it's written again.
+        let token = clipboard.change_token();
+        hub.remote_clip(2, "a2".into(), Content::Text("from the phone".into()), None);
+        assert_ne!(clipboard.change_token(), token);
     }
 
     #[test]

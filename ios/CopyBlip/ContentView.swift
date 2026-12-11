@@ -399,6 +399,13 @@ private struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var confirmingLeave = false
 
+    private static let version: String = {
+        let info = Bundle.main.infoDictionary
+        let marketing = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "Version \(marketing) (\(build))"
+    }()
+
     var body: some View {
         NavigationStack {
             List {
@@ -440,6 +447,10 @@ private struct SettingsSheet: View {
                         } message: {
                             Text("This \(DeviceKind.name) stops syncing and forgets its devices and recent items until you join again.")
                         }
+                } footer: {
+                    Text(Self.version)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 8)
                 }
             }
             .navigationTitle("Settings")

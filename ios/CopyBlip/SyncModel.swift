@@ -466,6 +466,9 @@ final class SyncModel {
     /// start. Only something newer than what's on the clipboard replaces it.
     private var arrivals = 0
     private var onClipboard = 0
+    /// Sends and copies made in the app, which a fetch started before them
+    /// doesn't replace.
+    private var localTakes = 0
     /// Sends for this group not finished yet. A clip that arrives during
     /// one is older than it, or is the send coming back.
     private var sendsInFlight = 0
@@ -515,6 +518,7 @@ final class SyncModel {
     private func tookClipboard() {
         arrivals += 1
         onClipboard = arrivals
+        localTakes += 1
     }
 
     private func apply(_ received: Received, order: Int, newest: Bool) {
@@ -637,6 +641,8 @@ final class SyncModel {
     /// For the paste button, which never shows the paste prompt.
     func send(pasted providers: [NSItemProvider]) {
         guard let provider = providers.first else { return }
+        // Newer than anything arriving while it loads.
+        tookClipboard()
         Task {
             if let text = await Self.text(from: provider) {
                 send(.text(text))
@@ -674,8 +680,8 @@ final class SyncModel {
         // A copy made while this runs, as in another app beside Carryover in
         // Split View, is newer than anything fetched and isn't replaced.
         let changeCount = UIPasteboard.general.changeCount
-        // A send started meanwhile is newer than anything fetched, too.
-        let onClipboard = self.onClipboard
+        // So is a send or copy made in the app meanwhile.
+        let localTakes = self.localTakes
         run("Checking your devices…") { stillCurrent in
             let (latest, addresses, seen) = try await client.latest()
             try stillCurrent()
@@ -690,11 +696,19 @@ final class SyncModel {
             let from = (device: received.viaDevice, name: received.via)
             self.arrivals += 1
             let order = self.arrivals
-            guard board.changeCount == changeCount, self.onClipboard == onClipboard else {
+            // Carryover's own writes meanwhile, as by a fetch before this
+            // one, are marked handled, so they don't count.
+            let copiedElsewhere = board.changeCount != changeCount && board.changeCount != self.handledChangeCount
+            let takenHere = self.localTakes != localTakes
+            guard !copiedElsewhere, !takenHere else {
                 // Kept in Recent, so it's a tap away.
                 self.lastClipID = received.id
                 self.record(.received, received.content, id: received.id, peers: [from], peerNames: [received.from])
-                return .failed("You copied something while this was arriving, so it's in Recent instead of on your clipboard.")
+                if copiedElsewhere {
+                    return .failed("You copied something while this was arriving, so it's in Recent instead of on your clipboard.")
+                }
+                // A send waiting behind this shows its own status.
+                return self.sendsInFlight > 0 ? nil : .upToDate
             }
             return self.write(received, order: order)
         }
@@ -722,7 +736,8 @@ final class SyncModel {
     /// Runs one sync at a time: a tap during an automatic sync waits for it.
     /// `work` calls `stillCurrent` after each network step and stops if the
     /// group changed meanwhile.
-    private func run(_ message: String, whenDone: (@MainActor () -> Void)? = nil, _ work: @escaping @MainActor (_ stillCurrent: @MainActor () throws -> Void) async throws -> Status) {
+    /// `work` returns nil to leave the status to the sync after it.
+    private func run(_ message: String, whenDone: (@MainActor () -> Void)? = nil, _ work: @escaping @MainActor (_ stillCurrent: @MainActor () throws -> Void) async throws -> Status?) {
         status = .working(message)
         let generation = self.generation
         let previous = running

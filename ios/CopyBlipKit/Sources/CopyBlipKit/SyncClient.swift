@@ -239,6 +239,10 @@ public struct SyncClient: Sendable {
             guard case let .service(name, _, _, _) = endpoint else { return true }
             return !reached.contains(name)
         }, timeout: .seconds(4))
+        if Task.isCancelled {
+            peers.forEach { $0.close() }
+            return []
+        }
         // A computer can answer at more than one address.
         var devices = Set<String>()
         return peers.filter { peer in

@@ -253,5 +253,6 @@ private actor Clips {
         try await Task.sleep(for: .milliseconds(50))
     }
     watching.cancel()
+    await watching.value
     #expect(await clips.ids == ["aa", "aa"])
 }

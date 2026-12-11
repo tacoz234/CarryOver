@@ -52,7 +52,11 @@ final class SyncModel {
     private(set) var verifyingGroupConnection = false
     /// Prevent a check's system alert from starting an automatic sync.
     private var checkingPaste = false
-    var permissionChecklistVisible = false
+    /// Watching stops while it's open, so a clip arriving can't change the
+    /// clipboard under its paste check.
+    var permissionChecklistVisible = false {
+        didSet { permissionChecklistVisible ? stopWatching() : startWatching() }
+    }
     private(set) var status = Status.idle
     private(set) var group: GroupKey?
     var showingSetup = false
@@ -263,6 +267,9 @@ final class SyncModel {
         // Whatever is on the clipboard now predates joining, so don't send it.
         handledChangeCount = UIPasteboard.general.changeCount
         status = .idle
+        // With the addresses the invite carried.
+        stopWatching()
+        startWatching()
         return true
     }
 
@@ -446,19 +453,25 @@ final class SyncModel {
     /// Stays connected to the computers while the app is open, so a copy
     /// made on one shows up here without opening the app again.
     private var watching: Task<Void, Never>?
-    /// Counts sends started, so a clip that arrived before one is known to be older.
-    private var sendCount = 0
+    /// Clips that arrived, applied one at a time after any sync in progress.
+    private var applying: Task<Void, Never>?
+    /// Sends started, and sends not finished yet, so a clip that arrived
+    /// before or during one is known to be older than it.
+    private var sendsStarted = 0
+    private var sendsInFlight = 0
 
     private func startWatching() {
-        guard watching == nil, !needsOnboarding, let client else { return }
+        guard watching == nil, group != nil, !needsOnboarding, !showingSetup, !permissionChecklistVisible, !checkingPaste else { return }
         let generation = self.generation
         let opening = running
         watching = Task { [weak self] in
             // After the sync the app starts on opening, so a copy this phone
-            // is sending isn't replaced by the clip it's replacing.
+            // is sending isn't replaced by the clip it's replacing, and with
+            // the addresses that sync found.
             await opening?.value
+            guard let client = self?.client, self?.generation == generation, !Task.isCancelled else { return }
             await client.watch { [weak self] clip in
-                await self?.pushed(clip, generation: generation)
+                await self?.arrived(clip, generation: generation)
             }
         }
     }
@@ -466,23 +479,36 @@ final class SyncModel {
     private func stopWatching() {
         watching?.cancel()
         watching = nil
+        applying?.cancel()
+        applying = nil
     }
 
-    /// A clip a computer passed on while the app was open.
-    private func pushed(_ received: Received, generation: Int) async {
-        let sends = sendCount
-        // After any sync in progress, so a clip this phone is sending, which
-        // the computers pass back, is known to be its own.
-        while let running { await running.value }
-        guard self.generation == generation, !Task.isCancelled, received.id != lastClipID,
-              !history.contains(where: { $0.id == received.id }) else { return }
+    /// A clip a computer passed on while the app was open. Returns right
+    /// away, so the connection keeps being read while a sync runs.
+    private func arrived(_ received: Received, generation: Int) {
+        // Computers pass this phone's own sends back, even one that failed
+        // after a computer got it.
+        guard generation == self.generation, received.fromDevice != device else { return }
+        // A clip that arrived during or before a send is older than it.
+        let olderThanASend = sendsInFlight > 0
+        let sends = sendsStarted
+        let previous = applying
+        applying = Task { [weak self] in
+            await previous?.value
+            // After any sync in progress, so this phone's own sends are known.
+            while let running = self?.running { await running.value }
+            guard let self, self.generation == generation, !Task.isCancelled else { return }
+            self.apply(received, olderThanASend: olderThanASend || self.sendsStarted != sends)
+        }
+    }
+
+    private func apply(_ received: Received, olderThanASend: Bool) {
+        guard received.id != lastClipID, !history.contains(where: { $0.id == received.id }) else { return }
         let board = UIPasteboard.general
-        let from = (device: received.viaDevice, name: received.via)
-        // A copy made here that isn't shared yet, or one sent since this
-        // arrived, is newer, so it stays on the clipboard.
+        // A copy made here that isn't shared yet is newer, so it stays.
         let unshared = board.changeCount != handledChangeCount && (board.hasStrings || board.hasImages)
-        guard sendCount == sends, !unshared, !checkingPaste else {
-            record(.received, received.content, id: received.id, peers: [from], peerNames: [received.from])
+        guard !olderThanASend, !unshared, !checkingPaste else {
+            record(.received, received.content, id: received.id, peers: [(device: received.viaDevice, name: received.via)], peerNames: [received.from])
             if unshared {
                 status = .failed("\(received.from) shared something, but you have a copy here that isn't shared yet, so it's in Recent instead of on your clipboard.")
             }
@@ -508,9 +534,11 @@ final class SyncModel {
     /// Sends the clipboard if it changed since last time, otherwise fetches the
     /// latest clip from the other devices.
     func appOpened() {
-        // After the sync below has started, so it waits for it.
+        guard !permissionChecklistVisible, !checkingPaste, !needsOnboarding, group != nil, !showingSetup else { return }
+        // After the sync below has started, so it waits for it. Not if the
+        // setup guide opens instead.
         defer { startWatching() }
-        guard !permissionChecklistVisible, !checkingPaste, !needsOnboarding, group != nil, !syncedSinceOpen, running == nil, !showingSetup else { return }
+        guard !syncedSinceOpen, running == nil else { return }
         syncedSinceOpen = true
         let board = UIPasteboard.general
         if board.changeCount != handledChangeCount, board.hasStrings || board.hasImages {
@@ -567,8 +595,9 @@ final class SyncModel {
             status = .failed("Invite links hold your group's key, so Carryover doesn't send them. Scan the QR code in Add a Device instead.")
             return
         }
-        sendCount += 1
-        run("Sending…") { stillCurrent in
+        sendsStarted += 1
+        sendsInFlight += 1
+        run("Sending…", whenDone: { self.sendsInFlight -= 1 }) { stillCurrent in
             let (sent, addresses) = try await client.send(content)
             try stillCurrent()
             self.handledChangeCount = changeCount
@@ -669,7 +698,7 @@ final class SyncModel {
     /// Runs one sync at a time: a tap during an automatic sync waits for it.
     /// `work` calls `stillCurrent` after each network step and stops if the
     /// group changed meanwhile.
-    private func run(_ message: String, _ work: @escaping @MainActor (_ stillCurrent: @MainActor () throws -> Void) async throws -> Status) {
+    private func run(_ message: String, whenDone: (@MainActor () -> Void)? = nil, _ work: @escaping @MainActor (_ stillCurrent: @MainActor () throws -> Void) async throws -> Status) {
         status = .working(message)
         let generation = self.generation
         let previous = running
@@ -696,6 +725,7 @@ final class SyncModel {
                 log.info("sync finished: \(String(describing: outcome), privacy: .private)")
             }
             if runCount == id { running = nil }
+            whenDone?()
             background.end()
         }
         running = task

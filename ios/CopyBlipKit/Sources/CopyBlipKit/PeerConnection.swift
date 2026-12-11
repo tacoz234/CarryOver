@@ -67,15 +67,11 @@ public final class PeerConnection: @unchecked Sendable {
 
     /// Next message other than a keepalive ping. Device lists are kept in
     /// `reported` rather than returned.
-    /// Frames longer than `limit` end the connection, and so does nothing at
-    /// all arriving, not even a ping, for `idle`.
+    /// Frames longer than `limit` end the connection, and so does no message
+    /// at all starting, not even a ping, for `idle`.
     public func receive(limit: Int = maxFrame, idle: Duration? = nil) async throws -> Message {
         while true {
-            let message = if let idle {
-                try await withTimeout(idle) { [self] in try await nextMessage(limit: limit) }
-            } else {
-                try await nextMessage(limit: limit)
-            }
+            let message = try await nextMessage(limit: limit, idle: idle)
             switch message {
             case .ping, .unknown: continue
             case let .devices(devices): reported = Presence.fitting(devices)
@@ -84,10 +80,22 @@ public final class PeerConnection: @unchecked Sendable {
         }
     }
 
-    private func nextMessage(limit: Int) async throws -> Message {
+    private func nextMessage(limit: Int, idle: Duration? = nil) async throws -> Message {
         guard var opener else { throw ConnectionError.closed }
-        let length = try Opener.frameLength(header: try await read(exactly: 4), limit: limit)
-        let message = try opener.open(try await read(exactly: length))
+        let header = if let idle {
+            try await withTimeout(idle) { [self] in try await read(exactly: 4) }
+        } else {
+            try await read(exactly: 4)
+        }
+        let length = try Opener.frameLength(header: header, limit: limit)
+        // Once a message starts, a large image gets as long as sending one
+        // does, about 4 Mbps at the slowest, rather than the idle limit.
+        let body = if let idle {
+            try await withTimeout(max(idle, .seconds(30 + length / 500_000))) { [self] in try await read(exactly: length) }
+        } else {
+            try await read(exactly: length)
+        }
+        let message = try opener.open(body)
         self.opener = opener
         return message
     }

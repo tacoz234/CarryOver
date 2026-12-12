@@ -50,13 +50,19 @@ Devices skip message types and fields they don't recognize, so newer versions ca
 
 Each side's first frame is `hello`. Nothing else is sent until the peer's `hello` authenticates, which proves it holds the key.
 
+## Binary transfers
+
+When both authenticated hellos include `"binary":true`, send images as a JSON `{"t":"blob","id":"<id>","size":123}` frame followed immediately by the declared number of PNG bytes. Each 262144-byte chunk (or shorter final remainder) is its own authenticated frame using the same directional counter. Do not interleave messages. Reject sizes outside 1 through 104857600 bytes, wrong chunk lengths, and failed authentication. Never apply partial data. Platform decoded-image limits still apply.
+
+On negotiated connections, desktops reply to incoming copies with `{"t":"ack","id":"<id>"}` after successful application or deduplication, or `{"t":"failed","id":"<id>"}` on rejection. This confirms one desktop, not delivery to forwarded peers. If either hello omits the flag, retain the legacy 16 MiB Base64 image format and omit acknowledgements.
+
 ## Sync rules
 
 - A `clip` or `image` with an ID that's already been seen is dropped. Otherwise it's applied and forwarded to other connections. If the content is already on the clipboard, it isn't rewritten, but it's still forwarded: a device that was away when the content first went around may be reachable only through this one.
 - When a copy holds both text and an image, only the text is sent.
 - The most recent clip to arrive wins. Device clocks aren't used, so a wrong clock can't block a device.
 - Nothing is sent on startup or connect, only after a new copy.
-- `latest` asks for the most recent clip, which is sent back to the asker only, with its original ID. The iPhone app sends this when opened. If nothing has been copied yet, there's no reply.
+- `latest` requests the most recent clip with its original ID. If none exists, negotiated peers reply with `{"t":"empty"}`; legacy peers stay silent.
 - Computers send their known devices in `hello`, and send `devices` to every connection whenever one of their own connections starts or ends. A device counts as online if it's connected directly, or if a directly connected computer reports it as connected. Only direct reports count, so peers can't keep a departed device online by repeating each other. The iPhone sends the devices it knows about in its `hello`, all marked not connected, so a computer that joined through the iPhone learns the rest of the group even while they're off.
 - Pings go out after 15 seconds of silence, and a connection is dropped after 45 seconds without a frame.
 

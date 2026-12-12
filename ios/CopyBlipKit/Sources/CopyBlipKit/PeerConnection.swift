@@ -12,6 +12,8 @@ public final class PeerConnection: @unchecked Sendable {
     private let queue = DispatchQueue(label: "copyblip.peer")
     private var sealer: Sealer?
     private var opener: Opener?
+    private(set) var binary = false
+    private let progressLimit: Duration = .seconds(15)
     public private(set) var peerName = ""
     /// The computer's device ID, from its hello.
     public private(set) var peerDevice = ""
@@ -33,12 +35,13 @@ public final class PeerConnection: @unchecked Sendable {
             try await write(Handshake.hello(nonce: nonce))
             let peerHello = try await read(exactly: Handshake.helloLength)
             (sealer, opener) = try Handshake.keys(group: group, ourNonce: nonce, peerHello: peerHello, role: .initiator)
-            try await send(.hello(device: device, name: name, devices: devices))
+            try await send(.hello(device: device, name: name, devices: devices, binary: true))
             // Nothing is shared until the peer proves it holds the group key.
-            guard case let .hello(peerDevice, peerName, devices) = try await receive() else {
+            guard case let .hello(peerDevice, peerName, devices, supportsBinary) = try await receive() else {
                 throw ProtocolError.unexpectedMessage
             }
             self.peerDevice = peerDevice
+            binary = supportsBinary
             self.peerName = peerName
             reported = devices
             if case let .hostPort(host, port)? = connection.currentPath?.remoteEndpoint {
@@ -50,6 +53,23 @@ public final class PeerConnection: @unchecked Sendable {
     }
 
     public func send(_ message: Message) async throws {
+        if case let .image(id, png) = message {
+            guard (1...(binary ? maxImage : legacyMaxImage)).contains(png.count) else { throw SyncError.tooLarge }
+            if binary {
+                try await sendFrame(.blob(id: id, size: png.count))
+                for offset in stride(from: png.startIndex, to: png.endIndex, by: chunkSize) {
+                    guard var sealer else { throw ConnectionError.closed }
+                    let frame = try sealer.sealBytes(png[offset..<min(offset + chunkSize, png.endIndex)])
+                    self.sealer = sealer
+                    try await write(frame)
+                }
+                return
+            }
+        }
+        try await sendFrame(message)
+    }
+
+    private func sendFrame(_ message: Message) async throws {
         guard var sealer else { throw ConnectionError.closed }
         let frame = try sealer.seal(message)
         self.sealer = sealer
@@ -58,13 +78,37 @@ public final class PeerConnection: @unchecked Sendable {
 
     /// Next message other than a keepalive ping. Device lists are kept in
     /// `reported` rather than returned.
-    public func receive() async throws -> Message {
+    public func receive(wait: Duration = .seconds(15), legacySilence: Bool = false) async throws -> Message {
+        let deadline = ContinuousClock.now + wait
         while true {
             guard var opener else { throw ConnectionError.closed }
-            let length = try Opener.frameLength(header: try await read(exactly: 4))
-            let message = try opener.open(try await read(exactly: length))
+            let first: Data
+            do {
+                let remaining = deadline - ContinuousClock.now
+                guard remaining > .zero else { throw ConnectionError.timedOut }
+                first = try await withTimeout(remaining) { [self] in try await read(exactly: 1) }
+            } catch ConnectionError.timedOut where legacySilence && !binary {
+                return .empty
+            }
+            let header = try await readProgress(3)
+            let length = try Opener.frameLength(header: first + header)
+            let message = try opener.open(try await readProgress(length))
             self.opener = opener
             switch message {
+            case let .blob(id, size):
+                guard binary else { throw ProtocolError.unexpectedMessage }
+                var png = Data(capacity: min(size, 4 * 1024 * 1024))
+                while png.count < size {
+                    let expected = min(chunkSize, size - png.count)
+                    let length = try Opener.frameLength(header: try await readProgress(4))
+                    guard length == expected + tagLength else { throw ProtocolError.badFrameLength(length) }
+                    let sealed = try await readProgress(length)
+                    png.append(try opener.openBytes(sealed))
+                }
+                self.opener = opener
+                return .image(id: id, png: png)
+            case let .image(_, png) where !(1...legacyMaxImage).contains(png.count): throw SyncError.tooLarge
+            case let .clip(_, text) where text.utf8.count > maxText: throw SyncError.tooLarge
             case .ping, .unknown: continue
             case let .devices(devices): reported = devices
             default: return message
@@ -74,12 +118,20 @@ public final class PeerConnection: @unchecked Sendable {
 
     /// Sends anything queued, then closes.
     public func finish() async {
+        try? await withTimeout(progressLimit) { [self] in
+            await withTaskCancellationHandler {
+                await flush()
+            } onCancel: { [connection] in connection.cancel() }
+        }
+        close()
+    }
+
+    private func flush() async {
         try? await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
             connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
                 if let error { done.resume(throwing: error) } else { done.resume() }
             })
         }
-        close()
     }
 
     public func close() {
@@ -106,11 +158,29 @@ public final class PeerConnection: @unchecked Sendable {
     }
 
     private func write(_ data: Data) async throws {
+        try await withTimeout(progressLimit) { [self] in
+            try await withTaskCancellationHandler {
+                try await sendData(data)
+            } onCancel: { [connection] in connection.cancel() }
+        }
+    }
+
+    private func sendData(_ data: Data) async throws {
         try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
             connection.send(content: data, completion: .contentProcessed { error in
                 if let error { done.resume(throwing: error) } else { done.resume() }
             })
         }
+    }
+
+    private func readProgress(_ count: Int) async throws -> Data {
+        var result = Data(capacity: count)
+        while result.count < count {
+            let amount = min(chunkSize + tagLength, count - result.count)
+            let part = try await withTimeout(progressLimit) { [self] in try await read(exactly: amount) }
+            result.append(part)
+        }
+        return result
     }
 
     private func read(exactly count: Int) async throws -> Data {

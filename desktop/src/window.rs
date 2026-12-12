@@ -88,6 +88,7 @@ impl Window {
 
     /// Sends a fresh snapshot, if anything changed since the last one.
     pub fn refresh(&mut self, app: &App) {
+        app.hub.history.lock().unwrap().refresh_thumbnails();
         let snapshot = app.snapshot();
         let history_changed = self.shown.as_ref().map(|shown| &shown["historyVersion"])
             != Some(&snapshot["historyVersion"]);

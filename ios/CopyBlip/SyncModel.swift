@@ -1,4 +1,5 @@
 import CopyBlipKit
+import ImageIO
 import Observation
 import Security
 import UIKit
@@ -113,6 +114,7 @@ final class SyncModel {
             .flatMap { try? JSONDecoder().decode([Device].self, from: $0) } ?? []
         history = (try? Data(contentsOf: Self.historyIndex))
             .flatMap { try? JSONDecoder().decode([HistoryItem].self, from: $0) } ?? []
+        retainRecent(history.filter { Self.validClipID($0.id) })
         #if DEBUG
         // Lets scripts pair a simulator without typing the code.
         if let code = ProcessInfo.processInfo.environment["COPYBLIP_PAIRING_CODE"] {
@@ -298,15 +300,45 @@ final class SyncModel {
             devices.removeAll { $0.name == name }
             devices.insert(Device(name: name, lastSeen: now, device: id), at: 0)
         }
+        guard Self.validClipID(id) else { return }
         var text: String?
         switch content {
         case let .text(value): text = value
-        case let .image(png): try? png.write(to: Self.imageFile(id), options: .atomic)
+        case let .image(png):
+            do { try png.write(to: Self.imageFile(id), options: .atomic) }
+            catch { return }
         }
         var items = history.filter { $0.id != id }
         items.insert(HistoryItem(id: id, date: now, direction: direction, peers: peers, text: text), at: 0)
-        for old in items.dropFirst(Self.historyLimit) { removeFiles(of: old) }
-        history = Array(items.prefix(Self.historyLimit))
+        retainRecent(items)
+    }
+
+    private static func validClipID(_ id: String) -> Bool {
+        (1...128).contains(id.utf8.count) && id.allSatisfy {
+            $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_")
+        }
+    }
+
+    private func retainRecent(_ items: [HistoryItem]) {
+        var remaining = 256 * 1024 * 1024
+        var kept: [HistoryItem] = []
+        for item in items {
+            let bytes: Int
+            if let text = item.text {
+                bytes = text.utf8.count
+            } else {
+                guard let size = try? Self.imageFile(item.id).resourceValues(forKeys: [.fileSizeKey]).fileSize else { continue }
+                bytes = size
+            }
+            if kept.count >= Self.historyLimit || bytes > remaining {
+                removeFiles(of: item)
+                remaining = 0
+            } else {
+                remaining -= bytes
+                kept.append(item)
+            }
+        }
+        if history != kept { history = kept }
     }
 
     private func removeFiles(of item: HistoryItem) {
@@ -328,14 +360,21 @@ final class SyncModel {
     func thumbnail(for item: HistoryItem) -> UIImage? {
         guard item.text == nil else { return nil }
         if let cached = thumbnails[item.id] { return cached }
-        // Loaded through Data: `path()` percent-encodes the space in
-        // "Application Support", so the file would never be found.
-        guard let png = try? Data(contentsOf: Self.imageFile(item.id)), let image = UIImage(data: png) else { return nil }
-        let scale = min(1, 600 / max(image.size.width, image.size.height, 1))
-        let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-        let thumbnail = image.preparingThumbnail(of: size) ?? image
+        guard let source = CGImageSourceCreateWithURL(Self.imageFile(item.id) as CFURL, nil),
+              let thumbnail = Self.downsample(source) else { return nil }
         thumbnails[item.id] = thumbnail
         return thumbnail
+    }
+
+    private static func downsample(_ source: CGImageSource) -> UIImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 600,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
     }
 
     /// Puts a past clip back on the clipboard. Marked as handled, so opening
@@ -543,7 +582,9 @@ final class SyncModel {
                 online = []
                 status = .failed("Your computer rejected this phone. Leave the group and join again with the current pairing code.")
             } catch SyncError.tooLarge {
-                status = .failed("That's too big to share. The limits are 1 MB of text or a 16 MB image.")
+                status = .failed("Share up to 1 MB of text or a 100 MB image. Older computers support images up to 16 MB.")
+            } catch SyncError.transferFailed {
+                status = .failed("Couldn't complete the clipboard transfer. Try again.")
             } catch {
                 status = .failed(error.localizedDescription)
             }
@@ -558,7 +599,8 @@ final class SyncModel {
             let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
             return .text(line.count > 120 ? String(line.prefix(120)) + "…" : line)
         case let .image(png):
-            return UIImage(data: png).map(Preview.image) ?? .text("An image")
+            guard let source = CGImageSourceCreateWithData(png as CFData, nil) else { return .text("An image") }
+            return downsample(source).map(Preview.image) ?? .text("An image")
         }
     }
 }

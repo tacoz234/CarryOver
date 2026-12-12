@@ -11,8 +11,10 @@ use std::io::{Read, Write};
 
 pub const GROUP_KEY_LEN: usize = 32;
 pub const MAX_TEXT: usize = 1024 * 1024;
-pub const MAX_IMAGE: usize = 16 * 1024 * 1024;
-/// Leaves room for MAX_IMAGE in base64, and MAX_TEXT after JSON escaping,
+pub const LEGACY_IMAGE: usize = 16 * 1024 * 1024;
+pub const MAX_IMAGE: usize = 100 * 1024 * 1024;
+const CHUNK: usize = 256 * 1024;
+/// Leaves room for LEGACY_IMAGE in base64, and MAX_TEXT after JSON escaping,
 /// which can grow text up to sixfold.
 const MAX_FRAME: usize = 24 * 1024 * 1024;
 const MAGIC: &[u8; 5] = b"CBLP\x01";
@@ -42,6 +44,8 @@ pub struct Presence {
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum Message {
     Hello {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binary: bool,
         device: String,
         name: String,
         /// The devices the sender knows about. Older versions leave it out.
@@ -59,6 +63,17 @@ pub enum Message {
     },
     /// Asks for the most recent clip. Phones send this when opened.
     Latest,
+    Blob {
+        id: String,
+        size: usize,
+    },
+    Empty,
+    Ack {
+        id: String,
+    },
+    Failed {
+        id: String,
+    },
     /// The sender's devices changed, such as one connecting or leaving.
     Devices {
         devices: Vec<Presence>,
@@ -102,14 +117,46 @@ fn frame_nonce(counter: u64) -> [u8; 12] {
 
 impl Sealer {
     pub fn send<W: Write>(&mut self, writer: &mut W, message: &Message) -> Result<()> {
-        let plaintext = serde_json::to_vec(message)?;
+        self.frame(writer, &serde_json::to_vec(message)?)
+    }
+
+    pub fn send_clip<W: Write>(
+        &mut self,
+        writer: &mut W,
+        message: &Message,
+        binary: bool,
+    ) -> Result<()> {
+        if let Message::Image { id, png } = message {
+            ensure!((1..=MAX_IMAGE).contains(&png.len()), "invalid image size");
+            if binary {
+                self.send(
+                    writer,
+                    &Message::Blob {
+                        id: id.clone(),
+                        size: png.len(),
+                    },
+                )?;
+                for chunk in png.chunks(CHUNK) {
+                    self.frame(writer, chunk)?;
+                }
+                return Ok(());
+            }
+            ensure!(
+                png.len() <= LEGACY_IMAGE,
+                "peer needs an update for large images"
+            );
+        }
+        self.send(writer, message)
+    }
+
+    fn frame<W: Write>(&mut self, writer: &mut W, plaintext: &[u8]) -> Result<()> {
         let nonce = frame_nonce(self.counter);
         let sealed = self
             .cipher
             .encrypt(
                 (&nonce).into(),
                 Payload {
-                    msg: &plaintext,
+                    msg: plaintext,
                     aad: b"",
                 },
             )
@@ -126,13 +173,30 @@ impl Sealer {
 
 impl Opener {
     pub fn recv<R: Read>(&mut self, reader: &mut R) -> Result<Message> {
+        let plaintext = self.frame(reader, MAX_FRAME)?;
+        serde_json::from_slice(&plaintext).context("malformed message")
+    }
+
+    pub fn receive_blob<R: Read>(&mut self, reader: &mut R, size: usize) -> Result<Vec<u8>> {
+        ensure!((1..=MAX_IMAGE).contains(&size), "invalid image size");
+        let mut bytes = Vec::new();
+        while bytes.len() < size {
+            let expected = CHUNK.min(size - bytes.len());
+            let chunk = self.frame(reader, expected + TAG_LEN)?;
+            ensure!(chunk.len() == expected, "bad chunk length");
+            if bytes.capacity() - bytes.len() < expected {
+                bytes.try_reserve_exact((size - bytes.len()).min(4 * 1024 * 1024))?;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    fn frame<R: Read>(&mut self, reader: &mut R, limit: usize) -> Result<Vec<u8>> {
         let mut len = [0u8; 4];
         reader.read_exact(&mut len)?;
         let len = u32::from_be_bytes(len) as usize;
-        ensure!(
-            (TAG_LEN..=MAX_FRAME).contains(&len),
-            "bad frame length {len}"
-        );
+        ensure!((TAG_LEN..=limit).contains(&len), "bad frame length {len}");
         let mut sealed = vec![0u8; len];
         reader.read_exact(&mut sealed)?;
         let nonce = frame_nonce(self.counter);
@@ -147,7 +211,7 @@ impl Opener {
             )
             .map_err(|_| anyhow::anyhow!("frame failed authentication"))?;
         self.counter += 1;
-        serde_json::from_slice(&plaintext).context("malformed message")
+        Ok(plaintext)
     }
 }
 
@@ -249,6 +313,50 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "large transfer; run in release mode"]
+    fn maximum_image_round_trip() {
+        let ((mut sender, _), (_, mut receiver), mut client, mut server) = pair([7; 32], [7; 32]);
+        let writer = thread::spawn(move || {
+            let image = Message::Image {
+                id: "full".into(),
+                png: vec![173; MAX_IMAGE],
+            };
+            assert!(sender.send_clip(&mut client, &image, false).is_err());
+            sender.send_clip(&mut client, &image, true).unwrap();
+            sender.send(&mut client, &Message::Ping).unwrap();
+        });
+        let Message::Blob { size, .. } = receiver.recv(&mut server).unwrap() else {
+            panic!()
+        };
+        assert_eq!(size, MAX_IMAGE);
+        let bytes = receiver.receive_blob(&mut server, size).unwrap();
+        assert_eq!(bytes.len(), MAX_IMAGE);
+        assert!(bytes.iter().all(|byte| *byte == 173));
+        assert_eq!(receiver.recv(&mut server).unwrap(), Message::Ping);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn chunks_are_authenticated_and_bounded() {
+        let ((mut sender, _), (_, mut receiver), _client, _server) = pair([7; 32], [7; 32]);
+        let mut wire = Vec::new();
+        let image = Message::Image {
+            id: "photo".into(),
+            png: vec![23; CHUNK + 13],
+        };
+        sender.send_clip(&mut wire, &image, true).unwrap();
+        assert!(wire.len() < CHUNK + 256);
+        *wire.last_mut().unwrap() ^= 1;
+        let mut input = wire.as_slice();
+        let Message::Blob { size, .. } = receiver.recv(&mut input).unwrap() else {
+            panic!()
+        };
+        assert!(receiver.receive_blob(&mut input, MAX_IMAGE + 1).is_err());
+        assert!(receiver.receive_blob(&mut input, 0).is_err());
+        assert!(receiver.receive_blob(&mut input, size).is_err());
+    }
+
+    #[test]
     fn wrong_group_key_is_rejected() {
         let ((mut cs, _), (_, mut so), mut c, mut s) = pair([1; 32], [2; 32]);
         cs.send(&mut c, &clip("secret")).unwrap();
@@ -318,6 +426,7 @@ mod tests {
         };
         assert!(devices.is_empty());
         let hello = Message::Hello {
+            binary: false,
             device: "a".into(),
             name: "Mac".into(),
             devices: vec![Presence {

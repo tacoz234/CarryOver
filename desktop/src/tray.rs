@@ -340,6 +340,18 @@ pub fn run(app: Arc<App>, open_window: bool) -> ! {
             }
         }
 
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(current) = &panel {
+            if current.is_visible() {
+                panel_hidden_at = None;
+            } else if panel_hidden_at.get_or_insert_with(Instant::now).elapsed()
+                >= Duration::from_secs(60)
+            {
+                panel = None;
+                panel_hidden_at = None;
+            }
+        }
+
         if let Some(tab) = open_tab {
             #[cfg(target_os = "linux")]
             if let Some(panel) = &panel {

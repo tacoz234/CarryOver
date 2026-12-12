@@ -125,6 +125,7 @@ public struct SyncClient: Sendable {
 
     /// Sends `content` to every device reached. Also returns the addresses that worked.
     public func send(_ content: Content) async throws -> (Sent, [Address]) {
+        if case let .image(bytes) = content, bytes.isEmpty { throw SyncError.tooLarge }
         let limit = if case .image = content { maxImage } else { maxText }
         guard content.byteCount <= limit else { throw SyncError.tooLarge }
         let id = Data((0..<16).map { _ in UInt8.random(in: .min ... .max) }).hex
@@ -133,6 +134,18 @@ public struct SyncClient: Sendable {
         let clip = content.message(id: id)
         let reached = try await reach { peer in
             try await peer.send(clip)
+            if peer.binary {
+                try await withTimeout(.seconds(30)) { () async throws -> Void in
+                    while true {
+                        switch try await peer.receive() {
+                        case .ack(let received) where received == id: return
+                        case .failed(let received) where received == id: throw SyncError.transferFailed
+                        case .clip, .image, .ack, .failed: continue
+                        default: throw SyncError.transferFailed
+                        }
+                    }
+                }
+            }
             await peer.finish()
             return true
         }
@@ -143,13 +156,13 @@ public struct SyncClient: Sendable {
     /// The most recent clip any device has, or nil if none has copied anything
     /// yet. Also returns the addresses that worked, and who's online.
     public func latest(wait: Duration = .seconds(2)) async throws -> (Received?, [Address], Seen) {
-        let reached = try await reach(stopWhen: { $0 != nil }) { peer -> Received? in
+        let reached = try await reach(stopWhen: { $0 != nil }, isEmpty: { $0 == nil }) { peer -> Received? in
             try await peer.send(.latest)
-            // No reply means the device hasn't seen a copy yet.
-            switch try? await withTimeout(wait, { try await peer.receive() }) {
-            case let .clip(id, text)?: return Received(id: id, content: .text(text), from: peer.peerName)
-            case let .image(id, png)?: return Received(id: id, content: .image(png), from: peer.peerName)
-            default: return nil
+            switch try await peer.receive(wait: wait, legacySilence: true) {
+            case let .clip(id, text): return Received(id: id, content: .text(text), from: peer.peerName)
+            case let .image(id, png): return Received(id: id, content: .image(png), from: peer.peerName)
+            case .empty: return nil
+            default: throw SyncError.transferFailed
             }
         }
         // Devices in a group hold the same latest clip, so the first answer will do.
@@ -175,9 +188,14 @@ public struct SyncClient: Sendable {
     /// every other computer the search finds.
     func reach<T: Sendable>(
         stopWhen: @escaping @Sendable (T) -> Bool = { _ in false },
+        isEmpty: (T) -> Bool = { _ in false },
         _ body: @escaping @Sendable (PeerConnection) async throws -> T
     ) async throws -> [Reached<T>] {
         let combined = await direct(stopWhen: stopWhen, body)
+        if combined.reached.allSatisfy({ isEmpty($0.value) }),
+           let failure = combined.failures.compactMap({ $0 as? SyncError }).first {
+            throw failure
+        }
         if !combined.reached.isEmpty {
             // A computer reached twice, at a remembered address and through
             // Bonjour or on two networks, counts once.
@@ -199,10 +217,11 @@ public struct SyncClient: Sendable {
         // restarting, would be left out of every sync after it.
         async let searched = endpoints()
         var attempt = Attempt<T>()
+        var rejected = Set<String>()
         if !remembered.isEmpty {
             // Short timeout, because a stale address shouldn't delay the search.
             let targets = remembered.compactMap(\.endpoint)
-            (attempt.reached, attempt.failures) = await each(targets, timeout: .milliseconds(1500), stopWhen: stopWhen, body)
+            (attempt.reached, attempt.failures, rejected) = await each(targets, timeout: .milliseconds(1500), stopWhen: stopWhen, body)
             attempt.foundAny = !attempt.reached.isEmpty
             // Fetching needs only one answer. Returning cancels the search.
             if Task.isCancelled || attempt.reached.contains(where: { stopWhen($0.value) }) { return attempt }
@@ -210,12 +229,12 @@ public struct SyncClient: Sendable {
         let found = await searched
         // Bonjour names each computer by its device ID, so ones already
         // reached at a remembered address aren't connected to twice.
-        let reachedDevices = Set(attempt.reached.map(\.device))
+        let reachedDevices = Set(attempt.reached.map(\.device)).union(rejected)
         let fresh = found.filter { endpoint in
             guard case let .service(name, _, _, _) = endpoint else { return true }
             return !reachedDevices.contains(name)
         }
-        let (reached, failed) = await each(fresh, timeout: .seconds(4), stopWhen: stopWhen, body)
+        let (reached, failed, _) = await each(fresh, timeout: .seconds(4), stopWhen: stopWhen, body)
         attempt.reached += reached
         attempt.failures += failed
         attempt.foundAny = attempt.foundAny || !found.isEmpty
@@ -227,36 +246,45 @@ public struct SyncClient: Sendable {
         timeout: Duration,
         stopWhen: @escaping @Sendable (T) -> Bool,
         _ body: @escaping @Sendable (PeerConnection) async throws -> T
-    ) async -> ([Reached<T>], [Error]) {
-        await withTaskGroup(of: Result<Reached<T>, Error>.self) { tasks in
+    ) async -> ([Reached<T>], [Error], Set<String>) {
+        await withTaskGroup(of: (Result<Reached<T>, Error>, String?).self) { tasks in
             for target in targets {
                 tasks.addTask { [self] in
                     let peer = PeerConnection(endpoint: target)
                     defer { peer.close() }
                     do {
                         try await peer.open(group: group, device: device, name: name, devices: known, timeout: timeout)
-                        let value = try await body(peer)
-                        return .success(Reached(value: value, name: peer.peerName, device: peer.peerDevice, address: peer.address, reported: peer.reported))
+                        let value: T
+                        do {
+                            value = try await body(peer)
+                        } catch let error as SyncError {
+                            return (.failure(error), peer.peerDevice)
+                        } catch {
+                            throw SyncError.transferFailed
+                        }
+                        return (.success(Reached(value: value, name: peer.peerName, device: peer.peerDevice, address: peer.address, reported: peer.reported)), nil)
                     } catch {
-                        return .failure(error)
+                        return (.failure(error), nil)
                     }
                 }
             }
             var reached: [Reached<T>] = []
             var failed: [Error] = []
-            for await result in tasks {
+            var rejected = Set<String>()
+            for await (result, device) in tasks {
+                if let device { rejected.insert(device) }
                 switch result {
                 case let .success(value):
                     reached.append(value)
                     if stopWhen(value.value) {
                         tasks.cancelAll()
-                        return (reached, failed)
+                        return (reached, failed, rejected)
                     }
                 case let .failure(error):
                     failed.append(error)
                 }
             }
-            return (reached, failed)
+            return (reached, failed, rejected)
         }
     }
 }
@@ -266,4 +294,5 @@ public enum SyncError: Error, Equatable {
     case unreachable
     case wrongCode
     case tooLarge
+    case transferFailed
 }

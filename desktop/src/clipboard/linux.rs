@@ -140,6 +140,10 @@ fn preferred_target(targets: &str) -> Option<(&str, bool)> {
 }
 
 impl Clipboard for LinuxClipboard {
+    fn delayed_ownership(&self) -> bool {
+        true
+    }
+
     fn change_token(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         if let Ok(content) = self.read_selection() {

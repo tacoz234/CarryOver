@@ -52,6 +52,69 @@ fn settle() {
 }
 
 #[test]
+fn negotiated_peer_gets_empty_failure_ack_and_lossless_chunks() {
+    let desktop = node("desktop", KEY);
+    let mut stream = TcpStream::connect(desktop.address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let (mut sender, mut receiver) = handshake(&mut stream, &KEY, Role::Initiator).unwrap();
+    sender
+        .send(
+            &mut stream,
+            &Message::Hello {
+                device: "mobile".into(),
+                name: "mobile".into(),
+                devices: vec![],
+                binary: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        receiver.recv(&mut stream).unwrap(),
+        Message::Hello { binary: true, .. }
+    ));
+    sender.send(&mut stream, &Message::Latest).unwrap();
+    assert_eq!(next(&mut receiver, &mut stream).unwrap(), Message::Empty);
+    let id = String::from("photo");
+    let clip = Message::Clip {
+        id: "retry".into(),
+        text: "hello".into(),
+    };
+    desktop.hub.set_paused(true);
+    sender.send(&mut stream, &clip).unwrap();
+    assert_eq!(
+        next(&mut receiver, &mut stream).unwrap(),
+        Message::Failed { id: "retry".into() }
+    );
+    desktop.hub.set_paused(false);
+    sender.send(&mut stream, &clip).unwrap();
+    assert_eq!(
+        next(&mut receiver, &mut stream).unwrap(),
+        Message::Ack { id: "retry".into() }
+    );
+    assert_eq!(desktop.clipboard.current().as_deref(), Some("hello"));
+    let image = Message::Image {
+        id: id.clone(),
+        png: vec![137; 262_151],
+    };
+    sender.send_clip(&mut stream, &image, true).unwrap();
+    assert_eq!(
+        next(&mut receiver, &mut stream).unwrap(),
+        Message::Ack { id: id.clone() }
+    );
+    sender.send(&mut stream, &Message::Latest).unwrap();
+    let Message::Blob { id: got, size } = next(&mut receiver, &mut stream).unwrap() else {
+        panic!()
+    };
+    assert_eq!(got, id);
+    assert_eq!(
+        receiver.receive_blob(&mut stream, size).unwrap(),
+        vec![137; 262_151]
+    );
+}
+
+#[test]
 fn copies_sync_both_ways_without_echoing() {
     let (a, b) = (node("a", KEY), node("b", KEY));
     connect(&a, &b);
@@ -166,6 +229,7 @@ fn phone(
         .unwrap();
     let (mut sealer, mut opener) = handshake(&mut stream, &KEY, Role::Initiator).unwrap();
     let hello = Message::Hello {
+        binary: false,
         device: "phone".into(),
         name: "phone".into(),
         devices: Vec::new(),
@@ -233,6 +297,7 @@ fn the_hello_tells_a_phone_who_is_online() {
     let mut stream = TcpStream::connect(b.address).unwrap();
     let (mut sealer, mut opener) = handshake(&mut stream, &KEY, Role::Initiator).unwrap();
     let hello = Message::Hello {
+        binary: false,
         device: "phone".into(),
         name: "phone".into(),
         devices: Vec::new(),
@@ -422,20 +487,36 @@ fn joined_invite_connects_without_discovery() {
     use copyblip::config::Config;
     // Bind a real LAN interface so this exercises the same private-address
     // invite parser as setup. Neither hub starts a discovery daemon.
-    let Some(ip) = if_addrs::get_if_addrs().unwrap().into_iter().find_map(|interface| {
-        match interface.ip() {
+    let Some(ip) = if_addrs::get_if_addrs()
+        .unwrap()
+        .into_iter()
+        .find_map(|interface| match interface.ip() {
             std::net::IpAddr::V4(ip) if ip.is_private() && !ip.is_loopback() => Some(ip),
             _ => None,
-        }
-    }) else { return };
+        })
+    else {
+        return;
+    };
     let listener = TcpListener::bind((ip, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let server_clipboard = Arc::new(MemoryClipboard::default());
-    let server = Hub::new(KEY, "existing".into(), "Existing Mac".into(), server_clipboard);
+    let server = Hub::new(
+        KEY,
+        "existing".into(),
+        "Existing Mac".into(),
+        server_clipboard,
+    );
     server.serve(listener);
     let invite = format!("carryover://join?code={}&peer={address}", hex::encode(KEY));
     let config = Config::from_invite(&invite).unwrap();
-    let joined = Hub::new(config.key().unwrap(), config.device, "Joined Mac".into(), Arc::new(MemoryClipboard::default()));
+    let joined = Hub::new(
+        config.key().unwrap(),
+        config.device,
+        "Joined Mac".into(),
+        Arc::new(MemoryClipboard::default()),
+    );
     joined.dial(Arc::new(Mutex::new(config.pairing_addresses)));
-    wait_for("direct invite connection", || server.peer_count() == 1 && joined.peer_count() == 1);
+    wait_for("direct invite connection", || {
+        server.peer_count() == 1 && joined.peer_count() == 1
+    });
 }

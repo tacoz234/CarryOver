@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,10 +25,10 @@ const SEEN_LIMIT: usize = 512;
 
 type Hash = [u8; 32];
 
-fn too_large(content: &Content) -> bool {
+fn invalid_size(content: &Content) -> bool {
     match content {
         Content::Text(text) => text.len() > MAX_TEXT,
-        Content::Image(png) => png.len() > MAX_IMAGE,
+        Content::Image(png) => !(1..=MAX_IMAGE).contains(&png.len()),
     }
 }
 
@@ -45,9 +45,9 @@ struct State {
     seen_order: VecDeque<String>,
     /// The clipboard contents we last sent or applied, so applying a clip
     /// doesn't look like a new copy to the watcher.
-    last_hash: Option<Hash>,
+    clipboard_version: Option<(u64, Hash)>,
     /// Answers `Latest` requests.
-    last_clip: Option<Message>,
+    last_clip: Option<Arc<Message>>,
     peers: HashMap<u64, Peer>,
     last_activity: Option<Activity>,
     next_connection: u64,
@@ -68,21 +68,68 @@ impl State {
         true
     }
 
-    fn broadcast(&self, message: &Message, except: Option<u64>) {
+    fn broadcast(&self, message: &Arc<Message>, except: Option<u64>) -> bool {
+        let mut queued = true;
         for (connection, peer) in &self.peers {
             if Some(*connection) != except {
-                let _ = peer.sender.send(message.clone());
+                queued &= peer.enqueue(message.clone());
             }
         }
+        queued
     }
 }
 
 struct Peer {
     device: String,
     name: String,
-    sender: Sender<Message>,
+    sender: SyncSender<Queued>,
+    binary: bool,
+    pending: Arc<AtomicUsize>,
     /// The devices this peer last said it knows about.
     reported: Vec<Presence>,
+}
+
+struct Queued {
+    message: Arc<Message>,
+    pending: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+impl Peer {
+    fn enqueue(&self, message: Arc<Message>) -> bool {
+        let bytes = match message.as_ref() {
+            Message::Image { png, .. }
+                if !self.binary && png.len() > crate::protocol::LEGACY_IMAGE =>
+            {
+                return false;
+            }
+            Message::Image { png, .. } => png.len(),
+            Message::Clip { text, .. } => text.len(),
+            _ => 0,
+        };
+        let pending = self.pending.clone();
+        if pending
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used + bytes <= 128 * 1024 * 1024).then_some(used + bytes)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.sender
+            .try_send(Queued {
+                message,
+                pending,
+                bytes,
+            })
+            .is_ok()
+    }
 }
 
 /// The last clip sent or received, for the tray menu.
@@ -186,6 +233,7 @@ pub struct Hub {
     device: String,
     name: String,
     clipboard: Arc<dyn Clipboard>,
+    applying: Mutex<()>,
     state: Mutex<State>,
     paused: AtomicBool,
     devices: Mutex<Devices>,
@@ -204,6 +252,7 @@ impl Hub {
             device,
             name,
             clipboard,
+            applying: Mutex::new(()),
             state: Mutex::new(State::default()),
             paused: AtomicBool::new(false),
             devices: Mutex::new(Devices::default()),
@@ -241,6 +290,8 @@ impl Hub {
     /// saving anything more to disk.
     pub fn leave(&self) {
         self.set_paused(true);
+        let _guard = self.applying.lock().unwrap();
+        self.state.lock().unwrap().last_clip = None;
         *self.devices.lock().unwrap() = Devices::default();
         *self.history.lock().unwrap() = History::default();
     }
@@ -253,10 +304,32 @@ impl Hub {
     /// Puts a clip from the history back on the clipboard. It isn't sent
     /// again, since the other devices had it already.
     pub fn copy_again(&self, id: &str) -> Result<()> {
+        let _guard = self.applying.lock().unwrap();
         let content = self.history.lock().unwrap().content(id)?;
-        // Marked as already shared, so the watcher doesn't send it.
-        self.state.lock().unwrap().last_hash = Some(content.digest());
-        self.clipboard.write(&content)
+        self.apply(&content)?;
+        let version = (self.clipboard.change_token(), content.digest());
+        self.state.lock().unwrap().clipboard_version = Some(version);
+        Ok(())
+    }
+
+    fn apply(&self, content: &Content) -> Result<()> {
+        let token = self.clipboard.change_token();
+        for delay in [40, 100, 200] {
+            match self.clipboard.write(content) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    #[cfg(windows)]
+                    if error.is::<crate::clipboard::windows::InvalidImage>() {
+                        return Err(error);
+                    }
+                    thread::sleep(Duration::from_millis(delay));
+                    if self.clipboard.change_token() != token {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        self.clipboard.write(content)
     }
 
     /// Drops a device from the list. It reappears if it connects again.
@@ -293,7 +366,7 @@ impl Hub {
         let message = Message::Devices {
             devices: self.presence(&state),
         };
-        state.broadcast(&message, except);
+        state.broadcast(&Arc::new(message), except);
     }
 
     fn reported(&self, connection: u64, devices: Vec<Presence>) {
@@ -370,106 +443,166 @@ impl Hub {
     /// overwrite clipboards on other devices with stale content.
     pub fn watch_clipboard(self: &Arc<Self>) {
         let hub = self.clone();
+        let mut token = hub.clipboard.change_token();
         thread::spawn(move || {
-            let mut token = hub.clipboard.change_token();
             loop {
-                thread::sleep(POLL_INTERVAL);
+                hub.clipboard.wait_for_change(POLL_INTERVAL);
+                let _guard = hub.applying.lock().unwrap();
                 let current = hub.clipboard.change_token();
-                if current != token {
-                    token = current;
-                    hub.local_change();
+                if current == token {
+                    continue;
+                }
+                token = current;
+                if hub
+                    .state
+                    .lock()
+                    .unwrap()
+                    .clipboard_version
+                    .is_some_and(|(version, _)| version == current)
+                {
+                    continue;
+                }
+                if hub.paused.load(Ordering::Relaxed) {
+                    continue;
+                }
+                for delay in [0, 40, 100, 200] {
+                    if delay != 0 {
+                        thread::sleep(Duration::from_millis(delay));
+                    }
+                    if hub.clipboard.change_token() != current {
+                        break;
+                    }
+                    match hub.clipboard.read() {
+                        Ok(Some(content)) => {
+                            if hub.clipboard.change_token() == current {
+                                hub.local_change(current, content);
+                            }
+                            break;
+                        }
+                        Ok(None) => break,
+                        Err(error) if delay == 200 => {
+                            hub.problem(format!("Clipboard read failed: {error}"))
+                        }
+                        Err(_) => continue,
+                    }
                 }
             }
         });
     }
 
-    fn local_change(&self) {
+    fn problem(&self, description: String) {
+        self.state.lock().unwrap().last_activity = Some(Activity {
+            description,
+            at: Instant::now(),
+        });
+    }
+
+    fn local_change(&self, token: u64, content: Content) {
         if self.paused.load(Ordering::Relaxed) {
             return;
         }
-        let content = match self.clipboard.read() {
-            Ok(Some(content)) => content,
-            Ok(None) => return,
-            Err(error) => {
-                eprintln!("could not read clipboard: {error:#}");
-                return;
-            }
-        };
-        if too_large(&content) {
-            eprintln!(
-                "skipped {}, which is over the size limit",
-                content.describe()
-            );
+        if invalid_size(&content) {
+            self.problem("Copy is empty or exceeds the size limit".into());
             return;
         }
         let digest = content.digest();
         let mut state = self.state.lock().unwrap();
-        if state.last_hash == Some(digest) {
+        if state.clipboard_version == Some((token, digest)) {
             return;
         }
-        state.last_hash = Some(digest);
+        if self.clipboard.delayed_ownership()
+            && state
+                .clipboard_version
+                .is_some_and(|(_, previous)| previous == digest)
+        {
+            state.clipboard_version = Some((token, digest));
+            return;
+        }
+        state.clipboard_version = Some((token, digest));
         let id = hex::encode(rand::random::<[u8; 16]>());
         state.mark_seen(&id);
-        eprintln!(
-            "sending {} to {} connection(s)",
-            content.describe(),
-            state.peers.len()
-        );
-        state.last_activity = Some(Activity {
-            description: format!("Sent {}", content.kind()),
-            at: Instant::now(),
-        });
-        let message = to_message(id.clone(), content.clone());
-        state.broadcast(&message, None);
-        state.last_clip = Some(message);
         drop(state);
+        let kind = content.kind();
         self.history
             .lock()
             .unwrap()
             .add(Direction::Sent, None, &id, &content);
+        let message = Arc::new(to_message(id, content));
+        let mut state = self.state.lock().unwrap();
+        let description = if state.peers.is_empty() {
+            format!("Copied {kind} locally")
+        } else if state.broadcast(&message, None) {
+            format!("Queued {kind}")
+        } else {
+            format!("Could not send {kind} to every device")
+        };
+        state.last_clip = Some(message);
+        state.last_activity = Some(Activity {
+            description,
+            at: Instant::now(),
+        });
     }
 
-    fn remote_clip(&self, connection: u64, id: String, content: Content) {
-        if too_large(&content) || self.paused.load(Ordering::Relaxed) {
-            return;
+    fn remote_clip(&self, connection: u64, id: String, content: Content) -> bool {
+        if invalid_size(&content)
+            || id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return false;
         }
-        let mut state = self.state.lock().unwrap();
-        if !state.mark_seen(&id) {
-            return;
+        let _guard = self.applying.lock().unwrap();
+        if self.paused.load(Ordering::Relaxed) {
+            return false;
         }
         let digest = content.digest();
-        let message = to_message(id.clone(), content.clone());
-        // Forwarded so devices that can only reach each other through us still
-        // sync. That includes content already on this clipboard: a device that
-        // was away or restarting when it first went around never got it, and
-        // the phone may have reached only this computer. The ID keeps it from
-        // looping, and devices that already have it don't rewrite it.
-        state.broadcast(&message, Some(connection));
-        state.last_clip = Some(message);
-        if state.last_hash == Some(digest) {
-            // Already on this clipboard, e.g. the phone sending back something
-            // it got through Universal Clipboard.
-            return;
+        let state = self.state.lock().unwrap();
+        if state.seen.contains(&id) {
+            return true;
         }
-        state.last_hash = Some(digest);
+        let version = state.clipboard_version;
         let from = state
             .peers
             .get(&connection)
             .map(|peer| peer.name.clone())
             .unwrap_or_default();
-        state.last_activity = Some(Activity {
-            description: format!("Received {} from {from}", content.kind()),
-            at: Instant::now(),
-        });
         drop(state);
-        self.history
-            .lock()
-            .unwrap()
-            .add(Direction::Received, Some(from), &id, &content);
-        eprintln!("received {}", content.describe());
-        if let Err(error) = self.clipboard.write(&content) {
-            eprintln!("could not write clipboard: {error:#}");
+        let mut token = self.clipboard.change_token();
+        let same = version == Some((token, digest));
+        let kind = content.kind();
+        if !same {
+            if let Err(error) = self.apply(&content) {
+                self.problem(format!("Clipboard write failed: {error}"));
+                return false;
+            }
+            token = self.clipboard.change_token();
+            self.history.lock().unwrap().add(
+                Direction::Received,
+                Some(from.clone()),
+                &id,
+                &content,
+            );
         }
+        let mut state = self.state.lock().unwrap();
+        state.mark_seen(&id);
+        state.clipboard_version = Some((token, digest));
+        let message = Arc::new(to_message(id, content));
+        let forwarded = state.broadcast(&message, Some(connection));
+        state.last_clip = Some(message);
+        if !same {
+            let description = if forwarded {
+                format!("Received {kind} from {from}")
+            } else {
+                format!("Received {kind}; forwarding incomplete")
+            };
+            state.last_activity = Some(Activity {
+                description,
+                at: Instant::now(),
+            });
+        }
+        true
     }
 
     pub fn serve(self: &Arc<Self>, listener: TcpListener) {
@@ -520,12 +653,14 @@ impl Hub {
     /// Runs one connection until it ends.
     fn run_connection(&self, mut stream: TcpStream, role: Role) -> Result<()> {
         stream.set_nodelay(true)?;
+        stream.set_write_timeout(Some(READ_TIMEOUT))?;
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let (mut sealer, mut opener) = handshake(&mut stream, &self.key, role)?;
         let devices = self.presence(&self.state.lock().unwrap());
         sealer.send(
             &mut stream,
             &Message::Hello {
+                binary: true,
                 device: self.device.clone(),
                 name: self.name.clone(),
                 devices,
@@ -533,6 +668,7 @@ impl Hub {
         )?;
         // Nothing is shared until the peer proves it holds the group key.
         let Message::Hello {
+            binary,
             device,
             name,
             devices: reported,
@@ -545,7 +681,7 @@ impl Hub {
         }
         stream.set_read_timeout(Some(READ_TIMEOUT))?;
 
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(64);
         let connection = {
             let mut state = self.state.lock().unwrap();
             let connection = state.next_connection;
@@ -556,6 +692,8 @@ impl Hub {
                     device: device.clone(),
                     name: name.clone(),
                     sender,
+                    binary,
+                    pending: Arc::default(),
                     reported: Vec::new(),
                 },
             );
@@ -569,8 +707,8 @@ impl Hub {
         self.announce(None);
 
         let writer_stream = stream.try_clone()?;
-        let writer = thread::spawn(move || write_loop(writer_stream, sealer, receiver));
-        let result = match self.read_loop(&mut stream, &mut opener, connection) {
+        let writer = thread::spawn(move || write_loop(writer_stream, sealer, receiver, binary));
+        let result = match self.read_loop(&mut stream, &mut opener, connection, binary) {
             // The peer hung up between frames, which is how phones finish.
             Err(error)
                 if error
@@ -596,37 +734,174 @@ impl Hub {
         stream: &mut TcpStream,
         opener: &mut Opener,
         connection: u64,
+        binary: bool,
     ) -> Result<()> {
         loop {
-            match opener.recv(stream)? {
-                Message::Clip { id, text } => self.remote_clip(connection, id, Content::Text(text)),
-                Message::Image { id, png } => self.remote_clip(connection, id, Content::Image(png)),
+            let message = opener.recv(stream)?;
+            let success = matches!(message, Message::Ack { .. });
+            let (id, content) = match message {
+                Message::Clip { id, text } => (id, Content::Text(text)),
+                Message::Image { id, png }
+                    if (1..=crate::protocol::LEGACY_IMAGE).contains(&png.len()) =>
+                {
+                    (id, Content::Image(png))
+                }
+                Message::Blob { id, size } if binary => {
+                    (id, Content::Image(opener.receive_blob(stream, size)?))
+                }
                 Message::Latest => {
                     let state = self.state.lock().unwrap();
-                    if let (Some(clip), Some(peer)) =
-                        (&state.last_clip, state.peers.get(&connection))
-                    {
-                        let _ = peer.sender.send(clip.clone());
+                    if let Some(peer) = state.peers.get(&connection) {
+                        let reply = match &state.last_clip {
+                            Some(clip) => clip.clone(),
+                            None if binary => Arc::new(Message::Empty),
+                            None => continue,
+                        };
+                        if !peer.enqueue(reply) {
+                            bail!("latest clip unavailable for peer");
+                        }
                     }
+                    continue;
                 }
-                Message::Devices { devices } => self.reported(connection, devices),
-                Message::Ping | Message::Unknown => {}
-                Message::Hello { .. } => bail!("unexpected hello"),
+                Message::Devices { devices } => {
+                    self.reported(connection, devices);
+                    continue;
+                }
+                Message::Ping | Message::Unknown | Message::Empty => continue,
+                Message::Ack { ref id } | Message::Failed { ref id } => {
+                    let mut state = self.state.lock().unwrap();
+                    if matches!(state.last_clip.as_deref(), Some(Message::Clip { id: last, .. } | Message::Image { id: last, .. }) if last == id)
+                    {
+                        let name = &state.peers[&connection].name;
+                        let description = if success {
+                            format!("Delivered to {name}")
+                        } else {
+                            format!("Could not deliver to {name}")
+                        };
+                        state.last_activity = Some(Activity {
+                            description,
+                            at: Instant::now(),
+                        });
+                    }
+                    continue;
+                }
+                _ => bail!("unexpected message"),
+            };
+            let applied = self.remote_clip(connection, id.clone(), content);
+            if binary {
+                let reply = if applied {
+                    Message::Ack { id }
+                } else {
+                    Message::Failed { id }
+                };
+                if !self.state.lock().unwrap().peers[&connection].enqueue(Arc::new(reply)) {
+                    bail!("delivery response queue full");
+                }
             }
         }
     }
 }
 
-fn write_loop(mut stream: TcpStream, mut sealer: Sealer, messages: mpsc::Receiver<Message>) {
+fn write_loop(
+    mut stream: TcpStream,
+    mut sealer: Sealer,
+    messages: mpsc::Receiver<Queued>,
+    binary: bool,
+) {
     loop {
-        let message = match messages.recv_timeout(PING_INTERVAL) {
-            Ok(message) => message,
-            Err(RecvTimeoutError::Timeout) => Message::Ping,
+        let result = match messages.recv_timeout(PING_INTERVAL) {
+            Ok(queued) => sealer.send_clip(&mut stream, &queued.message, binary),
+            Err(RecvTimeoutError::Timeout) => sealer.send(&mut stream, &Message::Ping),
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        if sealer.send(&mut stream, &message).is_err() {
+        if result.is_err() {
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct BusyClipboard(AtomicUsize);
+
+    impl Clipboard for BusyClipboard {
+        fn change_token(&self) -> u64 {
+            0
+        }
+        fn read(&self) -> Result<Option<Content>> {
+            Ok(None)
+        }
+        fn write(&self, _: &Content) -> Result<()> {
+            if self.0.fetch_add(1, Ordering::Relaxed) < 5 {
+                bail!("locked");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn empty_images_never_replace_latest() {
+        let clipboard = Arc::new(crate::clipboard::MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "local".into(), "test".into(), clipboard);
+        hub.local_change(1, Content::Text("keep".into()));
+        let latest = hub.state.lock().unwrap().last_clip.clone();
+        hub.local_change(2, Content::Image(vec![]));
+        assert!(!hub.remote_clip(0, "empty".into(), Content::Image(vec![])));
+        assert_eq!(latest, hub.state.lock().unwrap().last_clip);
+    }
+
+    #[test]
+    fn slow_peer_releases_byte_budget_on_drop_and_queue_rejection() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let peer = Peer {
+            device: "test".into(),
+            name: "test".into(),
+            sender,
+            binary: true,
+            pending: Arc::default(),
+            reported: vec![],
+        };
+        let image = Arc::new(Message::Image {
+            id: "test".into(),
+            png: vec![1; 1024],
+        });
+        assert!(peer.enqueue(image.clone()));
+        assert!(!peer.enqueue(image.clone()));
+        assert_eq!(peer.pending.load(Ordering::Relaxed), 1024);
+        drop(receiver.recv().unwrap());
+        assert_eq!(peer.pending.load(Ordering::Relaxed), 0);
+        peer.pending.store(128 * 1024 * 1024, Ordering::Relaxed);
+        assert!(!peer.enqueue(image));
+        assert!(peer.enqueue(Arc::new(Message::Empty)));
+    }
+
+    #[test]
+    fn copying_the_same_text_again_creates_a_new_delivery() {
+        let clipboard = Arc::new(crate::clipboard::MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "local".into(), "test".into(), clipboard.clone());
+        let copy = || {
+            clipboard.copy("same");
+            hub.local_change(clipboard.change_token(), clipboard.read().unwrap().unwrap());
+            hub.state.lock().unwrap().last_clip.clone().unwrap()
+        };
+        let first = copy();
+        let second = copy();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn failed_write_does_not_consume_clip_id_or_publish_content() {
+        let clipboard = Arc::new(BusyClipboard::default());
+        let hub = Hub::new([0; 32], "local".into(), "test".into(), clipboard.clone());
+        let deliver = || hub.remote_clip(0, "copy".into(), Content::Text("retry".into()));
+        assert!(!deliver());
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        assert!(deliver());
+        assert!(deliver());
+        assert_eq!(clipboard.0.load(Ordering::Relaxed), 6);
     }
 }

@@ -16,9 +16,14 @@ How Carryover looks and talks, on iPhone, iPad, Mac, Windows and Linux. Change t
 Some internal names are still CopyBlip, the app's earlier name, so paired devices and updates keep working. Users don't see them, so leave them alone:
 
 - bundle ID `com.coledeterman.CopyBlip`, the Keychain item and the Xcode project and folder names
-- the `copyblip` command and program file, and the `copyblip-releases` repo that copies before 0.3.2 update from
+- the program file inside `Carryover.app` (`Contents/MacOS/copyblip`), since login items from earlier versions run that exact path
+- `copyblip.exe` on Windows and `Carryover/copyblip` on Linux in copies installed by 0.4.1 or earlier. Windows copies keep that name as they update themselves; installing again replaces it with `carryover`
+- the `copyblip-*` update files attached to releases up to 0.4.1, and the `copyblip-releases` repo that copies before 0.3.2 update from
+- the Rust library crate `copyblip` and the `COPYBLIP_*` environment variables used for publishing and testing
 - the settings folders, `~/Library/Application Support/CopyBlip` on Mac and `%APPDATA%\CopyBlip` and `%LOCALAPPDATA%\CopyBlip` on Windows, the log `~/Library/Logs/CopyBlip.log`, and the Windows startup entry
 - the `_copyblip._tcp` network service, and the protocol's labels and `CBLP` header
+
+The command, the program the build makes, and the update files from 0.4.2 on are `carryover`.
 
 Invite links are `carryover://join?code=…`. Every platform still opens `copyblip://` links from before the rename.
 

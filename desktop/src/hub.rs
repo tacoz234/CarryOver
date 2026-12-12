@@ -2,13 +2,15 @@
 use crate::clipboard::{Clipboard, Content};
 use crate::history::{Direction, History};
 use crate::protocol::{
-    GroupKey, MAX_IMAGE, MAX_TEXT, Message, Opener, Presence, Role, Sealer, handshake,
+    GroupKey, MAX_HELLO_FRAME, MAX_IMAGE, MAX_TEXT, Message, Opener, Origin, Presence, Role,
+    Sealer, handshake, is_valid_clip_id,
 };
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -16,12 +18,21 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// How long a connection has, in total, to finish the nonce exchange and
+/// both hellos.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Incoming connections that haven't yet proven they hold the group key.
+/// More are dropped on accept, so strangers on the network can't tie up
+/// unbounded threads and memory.
+const MAX_PENDING_HANDSHAKES: usize = 32;
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(10);
 const SEEN_LIMIT: usize = 512;
+/// Matches the iPhone app's limit on device names.
+const MAX_ORIGIN_NAME: usize = 256;
+const MAX_FORGOTTEN: usize = 128;
 
 type Hash = [u8; 32];
 
@@ -32,11 +43,54 @@ fn invalid_size(content: &Content) -> bool {
     }
 }
 
-fn to_message(id: String, content: Content) -> Message {
+fn to_message(id: String, content: Content, from: Option<Origin>) -> Message {
     match content {
-        Content::Text(text) => Message::Clip { id, text },
-        Content::Image(png) => Message::Image { id, png },
+        Content::Text(text) => Message::Clip { id, text, from },
+        Content::Image(png) => Message::Image { id, png, from },
     }
+}
+
+fn holds(message: &Message, content: &Content) -> bool {
+    match (message, content) {
+        (Message::Clip { text, .. }, Content::Text(other)) => text == other,
+        (Message::Image { png, .. }, Content::Image(other)) => png == other,
+        _ => false,
+    }
+}
+
+fn origin_of(message: &Message) -> Option<Origin> {
+    match message {
+        Message::Clip { from, .. } | Message::Image { from, .. } => from.clone(),
+        _ => None,
+    }
+}
+
+/// The origin a peer claimed for a clip, if it's well formed. Peers hold the
+/// group key, so this is only a label.
+fn claimed_origin(from: Option<Origin>) -> Option<Origin> {
+    from.filter(|origin| {
+        crate::config::is_valid_device_id(&origin.device)
+            && !origin.name.trim().is_empty()
+            && origin.name.len() <= MAX_ORIGIN_NAME
+    })
+}
+
+fn clip_id(message: &Message) -> Option<&str> {
+    match message {
+        Message::Clip { id, .. } | Message::Image { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
+/// Invite links carry the group key, so they stay on this computer.
+fn is_invite_link(text: &str) -> bool {
+    let text = text.trim().as_bytes();
+    ["carryover://join?", "copyblip://join?"]
+        .iter()
+        .any(|scheme| {
+            text.get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme.as_bytes()))
+        })
 }
 
 #[derive(Default)]
@@ -166,47 +220,117 @@ pub struct DeviceStatus {
 struct Known {
     name: String,
     last_seen: u64,
+    /// Highest raw `last_seen` reported by peers, so forgetting suppresses
+    /// replays even if a peer's clock is ahead of ours while display and
+    /// outgoing presence stay capped to `now`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported_last_seen: Option<u64>,
 }
 
 #[derive(Default)]
 struct Devices {
     known: BTreeMap<String, Known>,
-    /// Where to save `known`. Unset in tests and plain `run`.
+    /// Devices the user removed locally, mapped to the Unix second when they
+    /// were forgotten. Offline peer reports no newer than this are ignored so
+    /// removed devices aren't gossiped back; connecting directly or being
+    /// reported connected / seen later clears the entry.
+    forgotten: BTreeMap<String, u64>,
+    /// Where to save `known` (with sibling `forgotten.json`). Unset in tests and plain `run`.
     path: Option<PathBuf>,
+}
+
+fn forgotten_path(path: &Path) -> PathBuf {
+    path.with_file_name("forgotten.json")
+}
+
+fn trim_forgotten(forgotten: &mut BTreeMap<String, u64>) {
+    while forgotten.len() > MAX_FORGOTTEN {
+        let Some(oldest) = forgotten
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        forgotten.remove(&oldest);
+    }
 }
 
 impl Devices {
     fn saw(&mut self, device: &str, name: &str) {
+        let cleared = self.forgotten.remove(device).is_some();
         self.known.insert(
             device.to_owned(),
             Known {
                 name: name.to_owned(),
                 last_seen: unix_now(),
+                reported_last_seen: None,
             },
         );
         self.save();
+        if cleared {
+            self.save_forgotten();
+        }
+    }
+
+    fn forget(&mut self, device: &str) {
+        let previous = self.known.remove(device).map_or(0, |known| {
+            known.last_seen.max(known.reported_last_seen.unwrap_or(0))
+        });
+        // Direct connections and `connected: true` reports clear this
+        // tombstone unconditionally, so storing the highest raw reported
+        // timestamp prevents replays under any forward clock skew without
+        // ever blocking a device that genuinely reconnects.
+        let at = unix_now().max(previous);
+        self.forgotten.insert(device.to_owned(), at);
+        trim_forgotten(&mut self.forgotten);
+        self.save();
+        self.save_forgotten();
     }
 
     /// Learns about devices from a peer's report. Doesn't overwrite what
-    /// this device saw itself with older news.
+    /// this device saw itself with older news, caps stored timestamps to `now`,
+    /// and ignores stale offline reports for devices the user forgot.
     fn merge(&mut self, reports: &[Presence], own: &str) {
+        let now = unix_now();
         let mut changed = false;
+        let mut forgotten_changed = false;
         for report in reports.iter().filter(|report| report.device != own) {
+            if let Some(&forgotten_at) = self.forgotten.get(&report.device) {
+                if !report.connected && report.last_seen <= forgotten_at {
+                    continue;
+                }
+                self.forgotten.remove(&report.device);
+                forgotten_changed = true;
+            }
+            let clamped = if report.connected {
+                now
+            } else {
+                report.last_seen.min(now)
+            };
             let known = self.known.entry(report.device.clone()).or_insert_with(|| {
                 changed = true;
                 Known {
                     name: report.name.clone(),
                     last_seen: 0,
+                    reported_last_seen: None,
                 }
             });
-            if report.last_seen > known.last_seen {
-                known.last_seen = report.last_seen;
+            if clamped > known.last_seen {
+                known.last_seen = clamped;
                 known.name = report.name.clone();
+                changed = true;
+            }
+            if !report.connected && report.last_seen > known.reported_last_seen.unwrap_or(0) {
+                known.reported_last_seen = Some(report.last_seen);
                 changed = true;
             }
         }
         if changed {
             self.save();
+        }
+        if forgotten_changed {
+            self.save_forgotten();
         }
     }
 
@@ -214,9 +338,29 @@ impl Devices {
         if let Some(path) = &self.path {
             let result = serde_json::to_vec_pretty(&self.known)
                 .map_err(anyhow::Error::from)
-                .and_then(|json| Ok(std::fs::write(path, json)?));
+                .and_then(|json| crate::config::write_private(path, &json));
             if let Err(error) = result {
                 eprintln!("couldn't save the device list: {error:#}");
+            }
+        }
+    }
+
+    fn save_forgotten(&self) {
+        if let Some(path) = &self.path {
+            let path = forgotten_path(path);
+            let result = if self.forgotten.is_empty() {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(anyhow::Error::from(error)),
+                }
+            } else {
+                serde_json::to_vec_pretty(&self.forgotten)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|json| crate::config::write_private(&path, &json))
+            };
+            if let Err(error) = result {
+                eprintln!("couldn't save forgotten devices: {error:#}");
             }
         }
     }
@@ -238,6 +382,66 @@ pub struct Hub {
     paused: AtomicBool,
     devices: Mutex<Devices>,
     pub history: Mutex<History>,
+    pending: Arc<AtomicUsize>,
+    max_pending: usize,
+}
+
+/// A place among the incoming connections still handshaking, given back
+/// when dropped.
+struct PendingSlot(Arc<AtomicUsize>);
+
+impl PendingSlot {
+    fn acquire(pending: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let slot = Self(pending.clone());
+        // Over the limit, dropping the slot takes the count back down.
+        (pending.fetch_add(1, Ordering::AcqRel) < max).then_some(slot)
+    }
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Gives every read and write the time left until `deadline`, so a peer
+/// that trickles bytes can't stretch the handshake past it.
+struct Deadline<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl Deadline<'_> {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "handshake took too long",
+            ));
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.remaining()?;
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let left = self.remaining()?;
+        self.stream.set_write_timeout(Some(left))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 impl Hub {
@@ -257,6 +461,8 @@ impl Hub {
             paused: AtomicBool::new(false),
             devices: Mutex::new(Devices::default()),
             history: Mutex::new(History::default()),
+            pending: Arc::new(AtomicUsize::new(0)),
+            max_pending: MAX_PENDING_HANDSHAKES,
         })
     }
 
@@ -280,8 +486,14 @@ impl Hub {
             .ok()
             .and_then(|json| serde_json::from_slice(&json).ok())
             .unwrap_or_default();
+        let mut forgotten: BTreeMap<String, u64> = std::fs::read(forgotten_path(&path))
+            .ok()
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default();
+        trim_forgotten(&mut forgotten);
         *self.devices.lock().unwrap() = Devices {
             known,
+            forgotten,
             path: Some(path),
         };
     }
@@ -332,11 +544,30 @@ impl Hub {
         self.clipboard.write(content)
     }
 
-    /// Drops a device from the list. It reappears if it connects again.
+    /// Removes one clip from the history, and drops it from `last_clip` if it
+    /// was the latest so peers can't fetch a deleted clip.
+    pub fn forget_clip(&self, id: &str) {
+        let _guard = self.applying.lock().unwrap();
+        self.history.lock().unwrap().remove(id);
+        let mut state = self.state.lock().unwrap();
+        if state.last_clip.as_deref().and_then(clip_id) == Some(id) {
+            state.last_clip = None;
+        }
+    }
+
+    /// Clears the clip history and drops `last_clip` so peers can't fetch
+    /// anything the user cleared.
+    pub fn clear_history(&self) {
+        let _guard = self.applying.lock().unwrap();
+        self.history.lock().unwrap().clear();
+        self.state.lock().unwrap().last_clip = None;
+    }
+
+    /// Drops a device from the list. It stays hidden from stale peer reports
+    /// and reappears if it connects again.
     pub fn forget(&self, device: &str) {
-        let mut devices = self.devices.lock().unwrap();
-        devices.known.remove(device);
-        devices.save();
+        self.devices.lock().unwrap().forget(device);
+        self.announce(None);
     }
 
     /// What this device knows, as sent to peers.
@@ -519,15 +750,22 @@ impl Hub {
             return;
         }
         state.clipboard_version = Some((token, digest));
+        if matches!(&content, Content::Text(text) if is_invite_link(text)) {
+            return;
+        }
         let id = hex::encode(rand::random::<[u8; 16]>());
         state.mark_seen(&id);
+        let origin = Origin {
+            device: self.device.clone(),
+            name: self.name.clone(),
+        };
         drop(state);
         let kind = content.kind();
         self.history
             .lock()
             .unwrap()
             .add(Direction::Sent, None, &id, &content);
-        let message = Arc::new(to_message(id, content));
+        let message = Arc::new(to_message(id, content, Some(origin)));
         let mut state = self.state.lock().unwrap();
         let description = if state.peers.is_empty() {
             format!("Copied {kind} locally")
@@ -543,14 +781,14 @@ impl Hub {
         });
     }
 
-    fn remote_clip(&self, connection: u64, id: String, content: Content) -> bool {
-        if invalid_size(&content)
-            || id.is_empty()
-            || id.len() > 128
-            || !id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
+    fn remote_clip(
+        &self,
+        connection: u64,
+        id: String,
+        content: Content,
+        from: Option<Origin>,
+    ) -> bool {
+        if !is_valid_clip_id(&id) || invalid_size(&content) {
             return false;
         }
         let _guard = self.applying.lock().unwrap();
@@ -563,10 +801,25 @@ impl Hub {
             return true;
         }
         let version = state.clipboard_version;
-        let from = state
-            .peers
-            .get(&connection)
-            .map(|peer| peer.name.clone())
+        // Versions before 0.4.2 don't say who copied it, so the best guess is
+        // the device that sent it here.
+        // Content that's already here and was the latest clip keeps its
+        // credit: it's the phone sending back what reached it through
+        // Universal Clipboard, not a new copy.
+        let echoed = state
+            .last_clip
+            .as_deref()
+            .filter(|last| version.is_some_and(|(_, hash)| hash == digest) && holds(last, &content))
+            .and_then(origin_of);
+        let origin = echoed.or_else(|| claimed_origin(from)).or_else(|| {
+            state.peers.get(&connection).map(|peer| Origin {
+                device: peer.device.clone(),
+                name: peer.name.clone(),
+            })
+        });
+        let from = origin
+            .as_ref()
+            .map(|origin| origin.name.clone())
             .unwrap_or_default();
         drop(state);
         let mut token = self.clipboard.change_token();
@@ -588,7 +841,7 @@ impl Hub {
         let mut state = self.state.lock().unwrap();
         state.mark_seen(&id);
         state.clipboard_version = Some((token, digest));
-        let message = Arc::new(to_message(id, content));
+        let message = Arc::new(to_message(id, content, origin));
         let forwarded = state.broadcast(&message, Some(connection));
         state.last_clip = Some(message);
         if !same {
@@ -609,10 +862,17 @@ impl Hub {
         let hub = self.clone();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                // Dropping the stream closes it.
+                let Some(slot) = PendingSlot::acquire(&hub.pending, hub.max_pending) else {
+                    continue;
+                };
                 let hub = hub.clone();
                 thread::spawn(move || {
                     let peer = stream.peer_addr();
-                    if let Err(error) = hub.run_connection(stream, Role::Responder) {
+                    let mut established = false;
+                    if let Err(error) =
+                        hub.run_connection(stream, Role::Responder, Some(slot), &mut established)
+                    {
                         eprintln!("connection from {peer:?} ended: {error:#}");
                     }
                 });
@@ -636,11 +896,21 @@ impl Hub {
                     .filter_map(|target| target.to_socket_addrs().ok())
                     .flatten();
                 for address in resolved {
-                    if let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+                    let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) else {
+                        continue;
+                    };
+                    let mut established = false;
+                    if let Err(error) =
+                        hub.run_connection(stream, Role::Initiator, None, &mut established)
+                    {
+                        eprintln!("connection to {address} ended: {error:#}");
+                    }
+                    // Starts over from the first address only after a real
+                    // connection. An address that answers but isn't another
+                    // device in this group, such as this computer itself or
+                    // one in another group, mustn't hide the ones after it.
+                    if established {
                         delay = Duration::from_millis(250);
-                        if let Err(error) = hub.run_connection(stream, Role::Initiator) {
-                            eprintln!("connection to {address} ended: {error:#}");
-                        }
                         break;
                     }
                 }
@@ -650,15 +920,25 @@ impl Hub {
         });
     }
 
-    /// Runs one connection until it ends.
-    fn run_connection(&self, mut stream: TcpStream, role: Role) -> Result<()> {
+    /// Runs one connection until it ends. `slot`, held by incoming
+    /// connections, is given back once the peer's hello authenticates.
+    /// `established` is set once it's connected to another device in the group.
+    fn run_connection(
+        &self,
+        mut stream: TcpStream,
+        role: Role,
+        slot: Option<PendingSlot>,
+        established: &mut bool,
+    ) -> Result<()> {
         stream.set_nodelay(true)?;
-        stream.set_write_timeout(Some(READ_TIMEOUT))?;
-        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        let (mut sealer, mut opener) = handshake(&mut stream, &self.key, role)?;
+        let mut timed = Deadline {
+            stream: &mut stream,
+            deadline: Instant::now() + HANDSHAKE_TIMEOUT,
+        };
+        let (mut sealer, mut opener) = handshake(&mut timed, &self.key, role)?;
         let devices = self.presence(&self.state.lock().unwrap());
         sealer.send(
-            &mut stream,
+            &mut timed,
             &Message::Hello {
                 binary: true,
                 device: self.device.clone(),
@@ -667,18 +947,21 @@ impl Hub {
             },
         )?;
         // Nothing is shared until the peer proves it holds the group key.
+        // Until then, its frame is kept small.
         let Message::Hello {
             binary,
             device,
             name,
             devices: reported,
-        } = opener.recv(&mut stream)?
+        } = opener.recv_limited(&mut timed, MAX_HELLO_FRAME)?
         else {
             bail!("peer skipped its hello");
         };
+        drop(slot);
         if device == self.device {
             return Ok(());
         }
+        stream.set_write_timeout(Some(READ_TIMEOUT))?;
         stream.set_read_timeout(Some(READ_TIMEOUT))?;
 
         let (sender, receiver) = mpsc::sync_channel(64);
@@ -699,6 +982,7 @@ impl Hub {
             );
             connection
         };
+        *established = true;
         eprintln!("connected to {name}");
         self.devices.lock().unwrap().saw(&device, &name);
         self.reported(connection, reported);
@@ -739,28 +1023,18 @@ impl Hub {
         loop {
             let message = opener.recv(stream)?;
             let success = matches!(message, Message::Ack { .. });
-            let (id, content) = match message {
-                Message::Clip { id, text } => (id, Content::Text(text)),
-                Message::Image { id, png }
+            let (id, content, from) = match message {
+                Message::Clip { id, text, from } => (id, Content::Text(text), from),
+                Message::Image { id, png, from }
                     if (1..=crate::protocol::LEGACY_IMAGE).contains(&png.len()) =>
                 {
-                    (id, Content::Image(png))
+                    (id, Content::Image(png), from)
                 }
-                Message::Blob { id, size } if binary => {
-                    (id, Content::Image(opener.receive_blob(stream, size)?))
+                Message::Blob { id, size, from } if binary => {
+                    (id, Content::Image(opener.receive_blob(stream, size)?), from)
                 }
                 Message::Latest => {
-                    let state = self.state.lock().unwrap();
-                    if let Some(peer) = state.peers.get(&connection) {
-                        let reply = match &state.last_clip {
-                            Some(clip) => clip.clone(),
-                            None if binary => Arc::new(Message::Empty),
-                            None => continue,
-                        };
-                        if !peer.enqueue(reply) {
-                            bail!("latest clip unavailable for peer");
-                        }
-                    }
+                    self.send_latest(connection);
                     continue;
                 }
                 Message::Devices { devices } => {
@@ -787,7 +1061,7 @@ impl Hub {
                 }
                 _ => bail!("unexpected message"),
             };
-            let applied = self.remote_clip(connection, id.clone(), content);
+            let applied = self.remote_clip(connection, id.clone(), content, from);
             if binary {
                 let reply = if applied {
                     Message::Ack { id }
@@ -797,6 +1071,24 @@ impl Hub {
                 if !self.state.lock().unwrap().peers[&connection].enqueue(Arc::new(reply)) {
                     bail!("delivery response queue full");
                 }
+            }
+        }
+    }
+
+    fn send_latest(&self, connection: u64) {
+        if self.is_paused() {
+            return;
+        }
+        let state = self.state.lock().unwrap();
+        if let Some(peer) = state.peers.get(&connection) {
+            match &state.last_clip {
+                Some(clip) => {
+                    peer.enqueue(clip.clone());
+                }
+                None if peer.binary => {
+                    peer.enqueue(Arc::new(Message::Empty));
+                }
+                None => {}
             }
         }
     }
@@ -842,6 +1134,31 @@ mod tests {
             Ok(())
         }
     }
+    use crate::clipboard::MemoryClipboard;
+
+    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Reads the server's 37-byte nonce, or returns None if it hung up first.
+    fn server_nonce(stream: &mut TcpStream) -> Option<[u8; 37]> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut nonce = [0u8; 37];
+        match stream.read_exact(&mut nonce) {
+            Ok(()) => Some(nonce),
+            Err(error) => {
+                assert_ne!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+                assert_ne!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+                None
+            }
+        }
+    }
 
     #[test]
     fn empty_images_never_replace_latest() {
@@ -850,7 +1167,7 @@ mod tests {
         hub.local_change(1, Content::Text("keep".into()));
         let latest = hub.state.lock().unwrap().last_clip.clone();
         hub.local_change(2, Content::Image(vec![]));
-        assert!(!hub.remote_clip(0, "empty".into(), Content::Image(vec![])));
+        assert!(!hub.remote_clip(0, "ab".into(), Content::Image(vec![]), None));
         assert_eq!(latest, hub.state.lock().unwrap().last_clip);
     }
 
@@ -866,6 +1183,7 @@ mod tests {
             reported: vec![],
         };
         let image = Arc::new(Message::Image {
+            from: None,
             id: "test".into(),
             png: vec![1; 1024],
         });
@@ -897,11 +1215,482 @@ mod tests {
     fn failed_write_does_not_consume_clip_id_or_publish_content() {
         let clipboard = Arc::new(BusyClipboard::default());
         let hub = Hub::new([0; 32], "local".into(), "test".into(), clipboard.clone());
-        let deliver = || hub.remote_clip(0, "copy".into(), Content::Text("retry".into()));
+        let deliver = || hub.remote_clip(0, "ab".into(), Content::Text("retry".into()), None);
         assert!(!deliver());
         assert!(hub.state.lock().unwrap().last_clip.is_none());
         assert!(deliver());
         assert!(deliver());
         assert_eq!(clipboard.0.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn pending_handshakes_are_capped() {
+        let key = [4; 32];
+        let mut hub = Hub::new(
+            key,
+            "a".into(),
+            "A".into(),
+            Arc::new(MemoryClipboard::default()),
+        );
+        Arc::get_mut(&mut hub).unwrap().max_pending = 2;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        hub.serve(listener);
+        let pending = || hub.pending.load(Ordering::Acquire);
+
+        let mut first = TcpStream::connect(address).unwrap();
+        let mut second = TcpStream::connect(address).unwrap();
+        assert!(server_nonce(&mut first).is_some());
+        assert!(server_nonce(&mut second).is_some());
+        wait_until("two pending", || pending() == 2);
+
+        let mut extra = TcpStream::connect(address).unwrap();
+        assert!(
+            server_nonce(&mut extra).is_none(),
+            "extra connection was served"
+        );
+        assert_eq!(pending(), 2);
+
+        // A stalled connection that leaves frees its place.
+        drop(first);
+        wait_until("one pending", || pending() == 1);
+
+        // A peer whose hello authenticates stops counting while it stays.
+        let mut peer = TcpStream::connect(address).unwrap();
+        let (mut sealer, mut opener) = handshake(&mut peer, &key, Role::Initiator).unwrap();
+        sealer
+            .send(
+                &mut peer,
+                &Message::Hello {
+                    binary: false,
+                    device: "b".into(),
+                    name: "B".into(),
+                    devices: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            opener.recv(&mut peer).unwrap(),
+            Message::Hello { .. }
+        ));
+        wait_until("hello to release its place", || pending() == 1);
+        wait_until("peer connected", || {
+            hub.state.lock().unwrap().peers.len() == 1
+        });
+
+        let mut third = TcpStream::connect(address).unwrap();
+        assert!(server_nonce(&mut third).is_some());
+        wait_until("two pending again", || pending() == 2);
+        drop(second);
+        drop(third);
+        wait_until("none pending", || pending() == 0);
+        drop(peer);
+    }
+
+    #[test]
+    fn handshake_has_an_overall_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let mut timed = Deadline {
+            stream: &mut server,
+            deadline: Instant::now() + Duration::from_millis(300),
+        };
+        // The peer sends a byte every 100ms, under any per-read timeout.
+        let dripper = thread::spawn(move || {
+            let mut client = client;
+            for _ in 0..20 {
+                if client.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let started = Instant::now();
+        let mut buffer = [0u8; 37];
+        let error = timed.read_exact(&mut buffer).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(server);
+        dripper.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_remote_ids_are_dropped_before_sync() {
+        let clipboard = Arc::new(MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard.clone());
+        let (sender, forwarded) = mpsc::sync_channel(64);
+        hub.state.lock().unwrap().peers.insert(
+            2,
+            Peer {
+                device: "b".into(),
+                name: "B".into(),
+                sender,
+                pending: Arc::default(),
+                binary: false,
+                reported: Vec::new(),
+            },
+        );
+
+        for id in ["../a", "/a", "", "ABC", "ａ", &"a".repeat(65)] {
+            hub.remote_clip(1, id.into(), Content::Text("text".into()), None);
+            hub.remote_clip(1, id.into(), Content::Image(vec![1]), None);
+        }
+        assert_eq!(clipboard.writes(), 0);
+        assert!(
+            forwarded
+                .try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        assert!(hub.state.lock().unwrap().seen.is_empty());
+        assert_eq!(hub.history.lock().unwrap().version, 0);
+
+        for id in ["0", &"f".repeat(64)] {
+            hub.remote_clip(1, id.into(), Content::Text(id.into()), None);
+            assert_eq!(clipboard.current().as_deref(), Some(id));
+            assert!(
+                matches!(forwarded.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id: got, .. }) if got == id)
+            );
+        }
+    }
+
+    fn hub_with_peer() -> (Arc<Hub>, mpsc::Receiver<Queued>) {
+        let clipboard = Arc::new(MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard);
+        let (sender, received) = mpsc::sync_channel(64);
+        hub.state.lock().unwrap().peers.insert(
+            2,
+            Peer {
+                device: "b".into(),
+                name: "B".into(),
+                sender,
+                pending: Arc::default(),
+                binary: false,
+                reported: Vec::new(),
+            },
+        );
+        (hub, received)
+    }
+
+    fn sent_origin(message: Result<Message, mpsc::TryRecvError>) -> Option<Origin> {
+        match message {
+            Ok(Message::Clip { from, .. } | Message::Image { from, .. }) => from,
+            other => panic!("expected a clip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clips_keep_who_copied_them() {
+        let (hub, peer) = hub_with_peer();
+        let home = Origin {
+            device: "home".into(),
+            name: "Home Mac".into(),
+        };
+        // Forwarded by B, copied on Home Mac: Home Mac gets the credit, here
+        // and when a phone asks for the latest clip.
+        hub.remote_clip(
+            2,
+            "a1".into(),
+            Content::Text("x".into()),
+            Some(home.clone()),
+        );
+        hub.send_latest(2);
+        assert_eq!(
+            sent_origin(peer.try_recv().map(|queued| (*queued.message).clone())),
+            Some(home)
+        );
+        let history = hub.history.lock().unwrap().to_json().to_string();
+        assert!(history.contains("Home Mac"), "{history}");
+
+        // An older version doesn't say, so it's B, which sent it here.
+        hub.remote_clip(2, "a2".into(), Content::Text("y".into()), None);
+        hub.send_latest(2);
+        let b = sent_origin(peer.try_recv().map(|queued| (*queued.message).clone())).unwrap();
+        assert_eq!((b.device.as_str(), b.name.as_str()), ("b", "B"));
+
+        // A malformed origin is ignored the same way.
+        let bad = Origin {
+            device: "no spaces".into(),
+            name: "X".into(),
+        };
+        hub.remote_clip(2, "a3".into(), Content::Text("z".into()), Some(bad));
+        hub.send_latest(2);
+        assert_eq!(
+            sent_origin(peer.try_recv().map(|queued| (*queued.message).clone()))
+                .unwrap()
+                .device,
+            "b"
+        );
+
+        // A local copy names this computer.
+        hub.clipboard.write(&Content::Text("mine".into())).unwrap();
+        hub.local_change(
+            hub.clipboard.change_token(),
+            hub.clipboard.read().unwrap().unwrap(),
+        );
+        let mine = sent_origin(peer.try_recv().map(|queued| (*queued.message).clone())).unwrap();
+        assert_eq!((mine.device.as_str(), mine.name.as_str()), ("a", "A"));
+
+        // The phone sends it back with a new ID, as after Universal
+        // Clipboard carried it there. This computer still gets the credit.
+        let phone = Origin {
+            device: "phone".into(),
+            name: "iPhone".into(),
+        };
+        hub.remote_clip(2, "a4".into(), Content::Text("mine".into()), Some(phone));
+        hub.send_latest(2);
+        let echo = sent_origin(peer.try_recv().map(|queued| (*queued.message).clone())).unwrap();
+        assert_eq!(echo.device, "a");
+    }
+
+    #[test]
+    fn latest_is_not_answered_while_paused() {
+        let (hub, peer) = hub_with_peer();
+        hub.remote_clip(1, "a1".into(), Content::Text("secret".into()), None);
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a1")
+        );
+
+        hub.send_latest(2);
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a1")
+        );
+
+        hub.set_paused(true);
+        hub.send_latest(2);
+        assert!(
+            peer.try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
+
+        hub.set_paused(false);
+        hub.send_latest(2);
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a1")
+        );
+    }
+
+    #[test]
+    fn deleting_or_clearing_history_drops_last_clip() {
+        let (hub, peer) = hub_with_peer();
+        hub.remote_clip(1, "a1".into(), Content::Text("first".into()), None);
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a1")
+        );
+        hub.remote_clip(1, "a2".into(), Content::Text("second".into()), None);
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a2")
+        );
+
+        // Deleting an older clip leaves the latest intact.
+        hub.forget_clip("a1");
+        assert!(hub.history.lock().unwrap().content("a1").is_err());
+        hub.send_latest(2);
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a2")
+        );
+
+        // Deleting the latest clip drops last_clip too.
+        hub.forget_clip("a2");
+        assert!(hub.history.lock().unwrap().content("a2").is_err());
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        hub.send_latest(2);
+        assert!(
+            peer.try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
+
+        // Same for an image clip.
+        hub.remote_clip(1, "a3".into(), Content::Image(vec![1, 2, 3]), None);
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Image { id, .. }) if id == "a3")
+        );
+        hub.forget_clip("a3");
+        assert!(hub.history.lock().unwrap().content("a3").is_err());
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        hub.send_latest(2);
+        assert!(
+            peer.try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
+
+        // Clearing history drops last_clip.
+        hub.remote_clip(1, "a4".into(), Content::Text("cleared".into()), None);
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a4")
+        );
+        hub.clear_history();
+        assert!(hub.history.lock().unwrap().content("a4").is_err());
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        hub.send_latest(2);
+        assert!(
+            peer.try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
+
+        // Leaving the group also drops last_clip.
+        hub.remote_clip(1, "a5".into(), Content::Text("left".into()), None);
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a5")
+        );
+        hub.leave();
+        assert!(hub.is_paused());
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        hub.set_paused(false);
+        hub.send_latest(2);
+        assert!(
+            peer.try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn copied_invite_links_are_not_sent_or_recorded() {
+        let clipboard = Arc::new(MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard.clone());
+        let (sender, peer) = mpsc::sync_channel(64);
+        hub.state.lock().unwrap().peers.insert(
+            2,
+            Peer {
+                device: "b".into(),
+                name: "B".into(),
+                sender,
+                pending: Arc::default(),
+                binary: false,
+                reported: Vec::new(),
+            },
+        );
+
+        for link in ["carryover://join?code=abc", "  COPYBLIP://join?code=abc\n"] {
+            clipboard.copy(link);
+            hub.local_change(
+                hub.clipboard.change_token(),
+                hub.clipboard.read().unwrap().unwrap(),
+            );
+        }
+        assert!(
+            peer.try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
+        assert_eq!(hub.history.lock().unwrap().version, 0);
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        assert!(hub.state.lock().unwrap().clipboard_version.is_some());
+
+        // Ordinary text still syncs.
+        clipboard.copy("hello");
+        hub.local_change(
+            hub.clipboard.change_token(),
+            hub.clipboard.read().unwrap().unwrap(),
+        );
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { text, .. }) if text == "hello")
+        );
+    }
+
+    #[test]
+    fn forgotten_devices_ignore_stale_gossip_until_they_sync_again() {
+        let dir = std::env::temp_dir().join(format!(
+            "copyblip-forgotten-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let devices_file = dir.join("devices.json");
+        let clipboard = Arc::new(MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "self".into(), "Mac".into(), clipboard.clone());
+        hub.remember_devices(devices_file.clone());
+
+        let now = unix_now();
+        let stale_report = Presence {
+            device: "old-linux".into(),
+            name: "cole-linux".into(),
+            connected: false,
+            // Two hours ahead of our clock to exercise large forward skew:
+            // display last_seen is capped to now, and forgetting still suppresses
+            // replays of the exact same stale report.
+            last_seen: now + 7200,
+        };
+        hub.reported(1, vec![stale_report.clone()]);
+        let status = hub.status();
+        assert_eq!(status.devices.len(), 1);
+        assert!(status.devices[0].last_seen <= unix_now());
+
+        // Removing it suppresses stale gossip, even across restarts.
+        hub.forget("old-linux");
+        assert!(hub.status().devices.is_empty());
+        hub.reported(1, vec![stale_report.clone()]);
+        assert!(hub.status().devices.is_empty());
+
+        let reloaded = Hub::new([0; 32], "self".into(), "Mac".into(), clipboard);
+        reloaded.remember_devices(devices_file.clone());
+        reloaded.reported(1, vec![stale_report]);
+        assert!(reloaded.status().devices.is_empty());
+
+        // Coming online through a peer brings it back and clears the tombstone.
+        reloaded.reported(
+            1,
+            vec![Presence {
+                device: "old-linux".into(),
+                name: "cole-linux".into(),
+                connected: true,
+                last_seen: now,
+            }],
+        );
+        assert_eq!(reloaded.status().devices.len(), 1);
+        assert!(!forgotten_path(&devices_file).exists());
+
+        // Forgetting again, then seeing a newer offline timestamp, also brings it back.
+        reloaded.forget("old-linux");
+        reloaded.reported(
+            1,
+            vec![Presence {
+                device: "old-linux".into(),
+                name: "cole-linux".into(),
+                connected: false,
+                last_seen: unix_now() + 120,
+            }],
+        );
+        assert_eq!(reloaded.status().devices.len(), 1);
+
+        // Direct connection always clears a tombstone regardless of timestamp.
+        reloaded.forget("old-linux");
+        reloaded
+            .devices
+            .lock()
+            .unwrap()
+            .saw("old-linux", "cole-linux");
+        assert_eq!(reloaded.status().devices.len(), 1);
+        assert!(reloaded.devices.lock().unwrap().forgotten.is_empty());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forgotten_list_is_bounded() {
+        let mut devices = Devices::default();
+        for i in 0..(MAX_FORGOTTEN + 20) {
+            devices.forgotten.insert(format!("d-{i}"), i as u64);
+        }
+        trim_forgotten(&mut devices.forgotten);
+        assert_eq!(devices.forgotten.len(), MAX_FORGOTTEN);
+        assert!(!devices.forgotten.contains_key("d-0"));
+        assert!(
+            devices
+                .forgotten
+                .contains_key(&format!("d-{}", MAX_FORGOTTEN + 19))
+        );
     }
 }

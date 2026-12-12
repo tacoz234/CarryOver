@@ -111,7 +111,7 @@ struct OnboardingView: View {
                     .font(.system(.largeTitle, design: .rounded, weight: .bold))
                     .tracking(-0.8)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Copy on your iPhone, Mac or PC.\nIt's ready on your other devices.")
+                Text("Copy on your \(DeviceKind.name), Mac or PC.\nIt's ready on your other devices.")
                     .font(.body).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -132,7 +132,7 @@ struct OnboardingView: View {
             HStack(spacing: 62) {
                 Image(systemName: "desktopcomputer").font(.system(size: 61, weight: .light))
                     .rotationEffect(.degrees(-8)).offset(y: 8)
-                Image(systemName: "iphone").font(.system(size: 65, weight: .light))
+                Image(systemName: DeviceKind.symbol).font(.system(size: 65, weight: .light))
                     .rotationEffect(.degrees(9)).offset(y: -9)
             }.foregroundStyle(.primary.opacity(0.7))
             RoundedRectangle(cornerRadius: 25, style: .continuous)
@@ -155,7 +155,7 @@ struct OnboardingView: View {
 
     private var pairing: some View {
         VStack(alignment: .leading, spacing: 20) {
-            heading("Connect your devices", subtitle: "Already have Carryover? Bring this iPhone into your group.")
+            heading("Connect your devices", subtitle: "Already have Carryover? Bring this \(DeviceKind.name) into your group.")
             VStack(spacing: 12) {
                 choice("I already use Carryover", detail: "Join your other devices.", icon: "laptopcomputer.and.iphone", selected: joining) { joining = true }
                 choice("This is my first device", detail: "Start a group and add devices later.", icon: "plus", selected: !joining) { joining = false }
@@ -295,7 +295,7 @@ struct OnboardingView: View {
         }
         let saved = joining ? model.join(code: code) : model.createGroup()
         if saved { newGroup = !joining } else {
-            error = "Couldn't securely save your group on this iPhone. Try again."
+            error = "Couldn't securely save your group on this \(DeviceKind.name). Try again."
         }
     }
 
@@ -319,7 +319,7 @@ struct OnboardingView: View {
                     .foregroundStyle(Brand.accent)
             } else if !newGroup {
                 Label("No devices reached yet", systemImage: "wifi.exclamationmark").fontWeight(.semibold)
-                Text("Keep Carryover open on your other device, use the same Wi-Fi, and allow Local Network in Settings. If you used an older invite, scan a fresh QR code from the updated Mac app.")
+                Text("Keep Carryover open on your other device, use the same Wi-Fi, and allow Local Network in Settings. If you used an older invite, scan a fresh QR code from Carryover on your computer.")
                     .font(.callout).foregroundStyle(.secondary)
                 Button("Try Again") { Task { await checkConnection() } }.disabled(checkingConnection)
             } else {
@@ -349,7 +349,7 @@ struct OnboardingView: View {
                             .frame(maxWidth: 170).padding(12).background(.white, in: RoundedRectangle(cornerRadius: 12))
                             .accessibilityLabel("QR code to join your Carryover group")
                     }
-                    Text("Scan this in Carryover on another iPhone, or paste the invite into setup on your computer.")
+                    Text("Scan this in Carryover on another iPhone or iPad, or paste the invite into setup on your computer.")
                         .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     Button(copied ? "Copied" : "Copy Invite Link", systemImage: copied ? "checkmark" : "link") {
                         model.copyWithoutSending(link); copied = true
@@ -358,7 +358,7 @@ struct OnboardingView: View {
                 .padding(20).frame(maxWidth: .infinity)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
             }
-            Text("Copy something, open Carryover, then paste.\niPhone syncs while the app is open.")
+            Text("Copy something, open Carryover, then paste.\n\(DeviceKind.name) syncs while the app is open.")
                 .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
     }

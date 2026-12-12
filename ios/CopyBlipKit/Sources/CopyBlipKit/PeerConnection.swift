@@ -4,6 +4,8 @@ import Network
 public enum ConnectionError: Error {
     case closed
     case timedOut
+    /// The address isn't on this network, so nothing is sent to it.
+    case notLocal
 }
 
 /// One authenticated connection to a desktop agent. The phone always dials.
@@ -31,19 +33,26 @@ public final class PeerConnection: @unchecked Sendable {
     public func open(group: GroupKey, device: String, name: String, devices: [Presence] = [], timeout: Duration = .seconds(4)) async throws {
         try await withTimeout(timeout) { [self] in
             try await waitUntilReady()
+            // Bonjour answers can name any address. Only devices on this network
+            // are sent anything, matching the desktop's discovery.
+            if let path = connection.currentPath, !isLocalPeer(remote: path.remoteEndpoint, local: path.localEndpoint) {
+                throw ConnectionError.notLocal
+            }
             let nonce = Handshake.newNonce()
             try await write(Handshake.hello(nonce: nonce))
             let peerHello = try await read(exactly: Handshake.helloLength)
             (sealer, opener) = try Handshake.keys(group: group, ourNonce: nonce, peerHello: peerHello, role: .initiator)
             try await send(.hello(device: device, name: name, devices: devices, binary: true))
             // Nothing is shared until the peer proves it holds the group key.
-            guard case let .hello(peerDevice, peerName, devices, supportsBinary) = try await receive() else {
+            // Its first message must be its hello, as the desktop requires.
+            guard case let .hello(peerDevice, peerName, devices, supportsBinary) = try await nextMessage(limit: maxHelloFrame),
+                  isValidDeviceID(peerDevice) else {
                 throw ProtocolError.unexpectedMessage
             }
             self.peerDevice = peerDevice
+            self.peerName = clippedDeviceName(peerName)
+            reported = Presence.fitting(devices)
             binary = supportsBinary
-            self.peerName = peerName
-            reported = devices
             if case let .hostPort(host, port)? = connection.currentPath?.remoteEndpoint {
                 // Drops the interface suffix, e.g. "%en0", which is only valid on this connection.
                 let name = "\(host)".split(separator: "%").first.map(String.init) ?? "\(host)"
@@ -53,10 +62,10 @@ public final class PeerConnection: @unchecked Sendable {
     }
 
     public func send(_ message: Message) async throws {
-        if case let .image(id, png) = message {
+        if case let .image(id, png, from) = message {
             guard (1...(binary ? maxImage : legacyMaxImage)).contains(png.count) else { throw SyncError.tooLarge }
             if binary {
-                try await sendFrame(.blob(id: id, size: png.count))
+                try await sendFrame(.blob(id: id, size: png.count, from: from))
                 for offset in stride(from: png.startIndex, to: png.endIndex, by: chunkSize) {
                     guard var sealer else { throw ConnectionError.closed }
                     let frame = try sealer.sealBytes(png[offset..<min(offset + chunkSize, png.endIndex)])
@@ -78,7 +87,7 @@ public final class PeerConnection: @unchecked Sendable {
 
     /// Next message other than a keepalive ping. Device lists are kept in
     /// `reported` rather than returned.
-    public func receive(wait: Duration = .seconds(15), legacySilence: Bool = false) async throws -> Message {
+    public func receive(limit: Int = maxFrame, wait: Duration = .seconds(15), legacySilence: Bool = false) async throws -> Message {
         let deadline = ContinuousClock.now + wait
         while true {
             guard var opener else { throw ConnectionError.closed }
@@ -91,12 +100,12 @@ public final class PeerConnection: @unchecked Sendable {
                 return .empty
             }
             let header = try await readProgress(3)
-            let length = try Opener.frameLength(header: first + header)
+            let length = try Opener.frameLength(header: first + header, limit: limit)
             let message = try opener.open(try await readProgress(length))
             self.opener = opener
             switch message {
-            case let .blob(id, size):
-                guard binary else { throw ProtocolError.unexpectedMessage }
+            case let .blob(id, size, from):
+                guard binary, isValidClipID(id) else { throw ProtocolError.unexpectedMessage }
                 var png = Data(capacity: min(size, 4 * 1024 * 1024))
                 while png.count < size {
                     let expected = min(chunkSize, size - png.count)
@@ -106,14 +115,22 @@ public final class PeerConnection: @unchecked Sendable {
                     png.append(try opener.openBytes(sealed))
                 }
                 self.opener = opener
-                return .image(id: id, png: png)
-            case let .image(_, png) where !(1...legacyMaxImage).contains(png.count): throw SyncError.tooLarge
-            case let .clip(_, text) where text.utf8.count > maxText: throw SyncError.tooLarge
+                return .image(id: id, png: png, from: from)
+            case let .image(_, png, _) where !(1...legacyMaxImage).contains(png.count): throw SyncError.tooLarge
+            case let .clip(_, text, _) where text.utf8.count > maxText: throw SyncError.tooLarge
             case .ping, .unknown: continue
-            case let .devices(devices): reported = devices
+            case let .devices(devices): reported = Presence.fitting(devices)
             default: return message
             }
         }
+    }
+
+    private func nextMessage(limit: Int) async throws -> Message {
+        guard var opener else { throw ConnectionError.closed }
+        let length = try Opener.frameLength(header: try await read(exactly: 4), limit: limit)
+        let message = try opener.open(try await read(exactly: length))
+        self.opener = opener
+        return message
     }
 
     /// Sends anything queued, then closes.
@@ -200,6 +217,40 @@ public final class PeerConnection: @unchecked Sendable {
             connection.cancel()
         }
     }
+}
+
+/// Whether `remote` is on this device's network: a private, link-local or
+/// loopback address, or an IPv6 address in the same /64 as `local`. Unknown
+/// endpoints, which have no address to check, are allowed.
+func isLocalPeer(remote: NWEndpoint?, local: NWEndpoint?) -> Bool {
+    guard case let .hostPort(host, _)? = remote else { return true }
+    switch host {
+    case let .ipv4(ip):
+        return isLocalIPv4(Array(ip.rawValue))
+    case let .ipv6(ip):
+        if let mapped = ip.asIPv4 { return isLocalIPv4(Array(mapped.rawValue)) }
+        let bytes = Array(ip.rawValue)
+        if ip.isLoopback || ip.isLinkLocal || bytes[0] & 0xfe == 0xfc { return true }
+        guard case let .hostPort(.ipv6(own), _)? = local else { return false }
+        return Array(own.rawValue).prefix(8) == bytes.prefix(8)
+    case .name:
+        return true
+    @unknown default:
+        return true
+    }
+}
+
+private func isLocalIPv4(_ b: [UInt8]) -> Bool {
+    b[0] == 127 || isSharedRangeIPv4(b)
+}
+
+/// Private, link-local, or `100.64.0.0/10`, which Tailscale and other mesh
+/// VPNs assign. Bonjour doesn't cross those VPNs, so an invite's address may
+/// be the only way to reach a computer on another network.
+func isSharedRangeIPv4(_ b: [UInt8]) -> Bool {
+    b[0] == 10 || (b[0] == 172 && (16...31).contains(b[1]))
+        || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254)
+        || (b[0] == 100 && (64...127).contains(b[1]))
 }
 
 /// Runs `body`, cancelling it if it takes longer than `limit`.

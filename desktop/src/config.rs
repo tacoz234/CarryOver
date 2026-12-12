@@ -5,11 +5,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PORT: u16 = 47820;
+const DEVICE_ID_FILE: &str = "device-id";
+
+pub fn is_valid_device_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn read_device_id(dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(dir.join(DEVICE_ID_FILE)).ok()?;
+    let id = text.trim();
+    is_valid_device_id(id).then(|| id.to_owned())
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Config {
     pub device: String,
-    /// LAN addresses supplied by the invite, as a fallback when mDNS is blocked.
+    /// LAN or VPN (such as Tailscale) addresses supplied by the invite, for
+    /// when mDNS is blocked or doesn't reach, as across a VPN.
     #[serde(default)]
     pub pairing_addresses: Vec<String>,
     group_key: String,
@@ -33,20 +48,30 @@ impl Config {
     }
 
     /// A link that joins a device to this group. Scanned as a QR code by the
-    /// iPhone's camera, or pasted into `copyblip join`.
+    /// iPhone's camera, or pasted into `carryover join`.
     pub fn invite_link(&self) -> String {
-        let mut addresses = self.pairing_addresses.clone();
-        if let Ok(interfaces) = if_addrs::get_if_addrs() {
-            for interface in interfaces {
-                let endpoint = std::net::SocketAddr::new(interface.ip(), DEFAULT_PORT).to_string();
-                if local_endpoint(&endpoint) && !addresses.contains(&endpoint) {
-                    addresses.push(endpoint);
-                }
+        let own = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|interface| std::net::SocketAddr::new(interface.ip(), DEFAULT_PORT).to_string());
+        self.invite_link_from(own)
+    }
+
+    /// This computer's own addresses come first: the addresses it was
+    /// invited with belong to another device and go stale when DHCP moves
+    /// it, so they must never crowd this computer's out of the 16 allowed.
+    fn invite_link_from(&self, own: impl IntoIterator<Item = String>) -> String {
+        let mut addresses: Vec<String> = Vec::new();
+        for address in own
+            .into_iter()
+            .chain(self.pairing_addresses.iter().cloned())
+        {
+            if local_endpoint(&address) && !addresses.contains(&address) {
+                addresses.push(address);
             }
         }
         let peers: String = addresses
             .iter()
-            .filter(|address| local_endpoint(address))
             .take(16)
             .map(|address| format!("&peer={address}"))
             .collect();
@@ -55,17 +80,51 @@ impl Config {
 
     pub fn from_invite(text: &str) -> Result<Self> {
         let mut config = Self::new(&parse_invite(text)?);
-        config.pairing_addresses = text
+        // Pasted invites end in a newline, which would otherwise stick to the
+        // last peer and make it unparseable.
+        let peers = text
+            .trim()
             .split('?')
             .nth(1)
             .unwrap_or_default()
             .split('&')
             .filter_map(|pair| pair.strip_prefix("peer="))
-            .filter(|address| local_endpoint(address))
-            .take(16)
-            .map(str::to_owned)
-            .collect();
+            .filter(|address| local_endpoint(address));
+        for peer in peers {
+            if config.pairing_addresses.len() == 16 {
+                break;
+            }
+            if !config.pairing_addresses.iter().any(|known| known == peer) {
+                config.pairing_addresses.push(peer.to_owned());
+            }
+        }
         Ok(config)
+    }
+
+    /// Reuses this machine's saved device ID if one already exists in `dir`,
+    /// preferring a valid `config.json` over the `device-id` sidecar so
+    /// restoring a config backup wins over a stale sidecar while leaving and
+    /// rejoining still reuses `device-id`.
+    pub fn with_saved_device(mut self, dir: &Path) -> Self {
+        let saved = Self::load(dir)
+            .ok()
+            .map(|config| config.device)
+            .filter(|id| is_valid_device_id(id))
+            .or_else(|| read_device_id(dir));
+        if let Some(device) = saved {
+            self.device = device;
+        }
+        self
+    }
+
+    /// Saves this machine's device ID separately from `config.json`, so
+    /// leaving a group doesn't lose it before the next join.
+    pub fn keep_device_id(&self, dir: &Path) -> Result<()> {
+        if !is_valid_device_id(&self.device) {
+            return Ok(());
+        }
+        fs::create_dir_all(dir)?;
+        write_private(&dir.join(DEVICE_ID_FILE), self.device.as_bytes())
     }
 
     /// Saves changes to an existing config.
@@ -96,18 +155,41 @@ impl Config {
                 path.display()
             );
         }
+        let switching_groups = path.exists()
+            && Self::load(dir)
+                .ok()
+                .is_none_or(|existing| existing.group_key != self.group_key);
         fs::create_dir_all(dir)?;
-        write_private(&path, &serde_json::to_vec_pretty(self)?)
+        // Persist the device-id sidecar before committing config.json so a
+        // write failure doesn't report failure after already changing groups.
+        self.keep_device_id(dir)?;
+        write_private(&path, &serde_json::to_vec_pretty(self)?)?;
+        if switching_groups {
+            // Nothing from the old group—known devices, tombstones, or clips—
+            // should carry over into a new group.
+            for file in ["devices.json", "forgotten.json"] {
+                let _ = fs::remove_file(dir.join(file));
+            }
+            let _ = fs::remove_dir_all(dir.join("history"));
+        }
+        Ok(())
     }
 }
 
 fn local_endpoint(text: &str) -> bool {
     match text.parse::<std::net::SocketAddr>() {
-        Ok(std::net::SocketAddr::V4(address)) => {
-            address.port() > 0 && (address.ip().is_private() || address.ip().is_link_local())
-        }
+        Ok(std::net::SocketAddr::V4(address)) => address.port() > 0 && local_ipv4(*address.ip()),
         _ => false,
     }
+}
+
+/// Private and link-local addresses, plus the 100.64.0.0/10 shared range
+/// that Tailscale and other mesh VPNs assign. A computer on another network
+/// can often reach the group only through its VPN address, and mDNS doesn't
+/// cross the VPN, so dropping these left such a computer with nothing to dial.
+fn local_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    ip.is_private() || ip.is_link_local() || (first == 100 && second & 0xc0 == 64)
 }
 
 /// Accepts an invite link or a bare pairing code, and returns the key.
@@ -145,7 +227,7 @@ pub fn parse_code(code: &str) -> Result<GroupKey> {
 }
 
 #[cfg(unix)]
-fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = fs::OpenOptions::new()
@@ -154,13 +236,17 @@ fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(path)?;
+    // The mode only applies to new files. Files written by older versions
+    // may be readable by others.
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     file.write_all(contents)?;
     Ok(())
 }
 
 /// %APPDATA% is only readable by the user by default.
 #[cfg(not(unix))]
-fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(fs::write(path, contents)?)
 }
 
@@ -228,6 +314,89 @@ mod tests {
     }
 
     #[test]
+    fn invites_carry_vpn_addresses_but_not_public_ones() {
+        let code = hex::encode([7; 32]);
+        let config = Config::from_invite(&format!("carryover://join?code={code}&peer=100.64.0.2:47820&peer=100.127.255.1:47820&peer=100.63.0.1:47820&peer=100.128.0.1:47820")).unwrap();
+        assert_eq!(
+            config.pairing_addresses,
+            ["100.64.0.2:47820", "100.127.255.1:47820"]
+        );
+    }
+
+    #[test]
+    fn shared_address_space_boundaries_are_exact() {
+        for accepted in [
+            "100.64.0.0:1",
+            "100.127.255.255:65535",
+            "10.0.0.1:47820",
+            "172.31.255.254:47820",
+            "169.254.0.1:47820",
+        ] {
+            assert!(local_endpoint(accepted), "should accept {accepted}");
+        }
+        for rejected in [
+            "100.63.255.255:47820",
+            "100.128.0.0:47820",
+            "99.64.0.1:47820",
+            "100.64.0.1:0",
+            "[::ffff:100.64.0.1]:47820",
+            "[fd7a:115c:a1e0::1]:47820",
+            "127.0.0.1:47820",
+            "8.8.8.8:47820",
+        ] {
+            assert!(!local_endpoint(rejected), "should reject {rejected}");
+        }
+    }
+
+    #[test]
+    fn repeated_invite_peers_take_one_slot() {
+        let code = hex::encode([7; 32]);
+        let repeats: String = (0..20).map(|_| "&peer=100.64.0.2:47820").collect();
+        let config = Config::from_invite(&format!(
+            "carryover://join?code={code}{repeats}&peer=192.168.50.35:47820"
+        ))
+        .unwrap();
+        assert_eq!(
+            config.pairing_addresses,
+            ["100.64.0.2:47820", "192.168.50.35:47820"]
+        );
+    }
+
+    #[test]
+    fn pasted_invites_keep_their_last_peer() {
+        let code = hex::encode([7; 32]);
+        for ending in ["\n", "\r\n", " \t\n"] {
+            let config = Config::from_invite(&format!(
+                "carryover://join?code={code}&peer=100.64.0.2:47820{ending}"
+            ))
+            .unwrap();
+            assert_eq!(config.pairing_addresses, ["100.64.0.2:47820"]);
+        }
+    }
+
+    #[test]
+    fn invites_list_own_addresses_before_inherited_ones() {
+        let mut config = Config::new(&[7; 32]);
+        config.pairing_addresses = (0..16).map(|i| format!("192.168.9.{i}:47820")).collect();
+        let link = config.invite_link_from([
+            "192.168.50.35:47820".to_owned(),
+            "100.64.0.2:47820".to_owned(),
+            "127.0.0.1:47820".to_owned(),
+            "192.168.9.0:47820".to_owned(),
+        ]);
+        let joined = Config::from_invite(&link).unwrap();
+        assert_eq!(joined.pairing_addresses.len(), 16);
+        assert_eq!(
+            joined.pairing_addresses[..3],
+            [
+                "192.168.50.35:47820",
+                "100.64.0.2:47820",
+                "192.168.9.0:47820"
+            ]
+        );
+    }
+
+    #[test]
     fn older_configs_still_load() {
         let old = r#"{"device":"ab","group_key":"00"}"#;
         let config: Config = serde_json::from_str(old).unwrap();
@@ -235,5 +404,57 @@ mod tests {
         // Ones that saved addresses or a relay load too. They're dropped.
         let old = r#"{"device":"ab","group_key":"00","peers":["mac:1"],"relay":"wss://x.dev"}"#;
         assert!(serde_json::from_str::<Config>(old).is_ok());
+    }
+
+    #[test]
+    fn saved_device_id_survives_leave_and_rejoin() {
+        let dir = std::env::temp_dir().join(format!(
+            "copyblip-device-id-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        let first = Config::new(&[1; 32]);
+        first.save(&dir, false).unwrap();
+
+        // Simulate Leave Group removing config.json while keeping device-id.
+        fs::remove_file(dir.join("config.json")).unwrap();
+        let rejoined = Config::from_invite(&hex::encode([1; 32]))
+            .unwrap()
+            .with_saved_device(&dir);
+        assert_eq!(rejoined.device, first.device);
+
+        // Existing installs predating device-id still preserve their ID on --force.
+        rejoined.save(&dir, true).unwrap();
+        fs::remove_file(dir.join(DEVICE_ID_FILE)).unwrap();
+        let forced = Config::from_invite(&hex::encode([2; 32]))
+            .unwrap()
+            .with_saved_device(&dir);
+        assert_eq!(forced.device, first.device);
+
+        // Live config.json takes precedence over a stale device-id sidecar.
+        fs::write(dir.join(DEVICE_ID_FILE), "stale-sidecar-id").unwrap();
+        let from_config = Config::from_invite(&hex::encode([2; 32]))
+            .unwrap()
+            .with_saved_device(&dir);
+        assert_eq!(from_config.device, first.device);
+
+        // Switching groups with --force clears old devices, tombstones, and history.
+        fs::write(dir.join("devices.json"), "{}").unwrap();
+        fs::write(dir.join("forgotten.json"), "{}").unwrap();
+        fs::create_dir_all(dir.join("history")).unwrap();
+        fs::write(dir.join("history/clip"), "old").unwrap();
+        from_config.save(&dir, true).unwrap();
+        assert!(!dir.join("devices.json").exists());
+        assert!(!dir.join("forgotten.json").exists());
+        assert!(!dir.join("history").exists());
+        assert_eq!(read_device_id(&dir).as_deref(), Some(first.device.as_str()));
+
+        // Malformed device-id files are ignored.
+        fs::remove_file(dir.join("config.json")).unwrap();
+        fs::write(dir.join(DEVICE_ID_FILE), "../bad id\n").unwrap();
+        let fresh = Config::new(&[3; 32]).with_saved_device(&dir);
+        assert_ne!(fresh.device, "../bad id");
+        assert!(is_valid_device_id(&fresh.device));
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

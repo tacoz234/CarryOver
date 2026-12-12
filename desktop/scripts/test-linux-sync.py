@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/copyblip").resolve())
+binary = str(Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/carryover").resolve())
 processes = []
 
 def wait(check, message):

@@ -1,22 +1,25 @@
 # iPhone and iPad distribution
 
-The app is version **0.4.0 (3)**, bundle ID `com.coledeterman.CopyBlip`, team `A6GZ8F6PF5`. The intended release is **free**, with **manual release after approval**. Do not submit for App Review as part of build or metadata preparation.
+The app is version **0.4.2 (5)**, bundle ID `com.coledeterman.CopyBlip`, team `A6GZ8F6PF5`. It's **free**, with **manual release after approval**.
 
-## App Store Connect preparation status
+## Status
 
-App record: https://appstoreconnect.apple.com/apps/6833283899/distribution/ios/version/inflight
+Version 0.4.0 (build 4) was approved and released in December 2026: https://apps.apple.com/app/id6833283899. App record: https://appstoreconnect.apple.com/apps/6833283899/distribution/ios/version/inflight
 
-On November 10, 2026, version 0.4.0 build 3 was uploaded, processed successfully and selected for the store version. Internal TestFlight testing is ready. The live listing has the en-US copy, support/marketing/privacy URLs, Utilities and Productivity categories, 4+ age rating, a free price (USA base with automatic regional equalization), availability selected in 175 territories, and manual release. No App Review or external beta review submission was created.
+Version 0.4.2 (build 5) adds the five new screenshots per device, credits a received clip to the device that copied it (issue #2), and lets invites reach computers over Tailscale (`100.64.0.0/10`). It ships with desktop 0.4.2, which adds who copied each clip to the protocol. Older apps and computers ignore it, so every mix of 0.4.0 to 0.4.2 still syncs.
 
-The privacy URL and the App Privacy data-collection label are separate settings. The latter still needs to be published as **Data Not Collected** on Apple's website; API preparation does not publish it. Reviewer instructions remain in `review-notes.txt` until a private contact first name, last name and phone number are provided to Apple. Account-specific declarations or agreements must be checked by the account holder before review.
+To ship a version:
 
-**Build 3 is already uploaded.** Bump the build number before uploading another binary. Do not rerun upload expecting Apple to replace that build.
+1. **Desktop first.** Reviewers download the companion from `releases/latest`. Build the Linux files on Linux with `desktop/scripts/package-linux.sh`, then publish with `desktop/scripts/publish-release.sh --linux DIR "…"` on the Mac that holds the release key.
+2. **Build.** Bump `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in both `project.yml` and `project.pbxproj`, then run `ios/scripts/prepare-app-store.sh --upload`. A build number can't be reused.
+3. **Store version.** Once the build has processed, select it for the version, fill in What's New, and submit. Screenshots and copy can change only on a version that hasn't been approved.
 
 ## Assets
 
 - `metadata.en-US.json`: store copy, URLs, privacy answers and intended settings. This is a preparation file, not a raw App Store Connect API request.
 - `review-notes.txt`: steps to review the real local-network workflow with the free computer companion. The app has no account or demo login.
-- `screenshots/en-US`: real simulator captures using synthetic clipboard items and an isolated test group; no production pairing keys or personal clipboard contents. Required medium iPhone: 1206 × 2622; additional large iPhone: 1320 × 2868; iPad: 2064 × 2752. These are PNG app screenshots, not generated mockups.
+- `screenshots/en-US`: five screenshots for each required size (medium iPhone 1206 × 2622, large iPhone 1320 × 2868, iPad 2064 × 2752), in upload order: a "Copy here. Paste there." graphic, the iPhone or iPad app after receiving a clip, adding a device by QR code, the computer app's device list, and a privacy summary. Upload them in that order: the first three show in search results.
+- `screenshots/source`: what makes them. `make.py` renders `slides.html`; `captures/` holds real iOS Simulator captures (iPhone 18 Pro Max and 13-inch iPad Pro, iOS 27.2) and renders of the computer app's own window (`desktop.py`). All use throwaway test groups with sample clips, never production pairing keys or personal clipboard contents. Changing screenshots needs a new App Store version; an approved version's screenshots are locked.
 - `ExportOptions.plist`: automatic App Store distribution signing. Private signing keys and API credentials must stay outside the repository.
 
 Public URLs:

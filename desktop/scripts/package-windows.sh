@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds Carryover-Setup.exe, what people download on Windows. It carries
-# copyblip.exe and the WebView2 loader that copyblip.exe needs beside it,
+# carryover.exe and the WebView2 loader that carryover.exe needs beside it,
 # unpacks them, and opens the setup wizard.
 #   package-windows.sh [out.exe]
 # Works on a Mac or Linux (needs MinGW: brew install mingw-w64), and on a PC
@@ -11,8 +11,10 @@ out=${1:-"$root/target/Carryover-Setup.exe"}
 target=x86_64-pc-windows-gnu
 cd "$root"
 cargo build --quiet --release --target $target
-CARRYOVER_EXE="$root/target/$target/release/copyblip.exe"
-CARRYOVER_LOADER="$root/$(cd "$root" && ls -t target/$target/release/build/webview2-com-sys-*/out/x64/WebView2Loader.dll | head -n 1)"
+CARRYOVER_EXE="$root/target/$target/release/carryover.exe"
+# Newer Cargo keeps build output in build/<crate>/<hash>, older Cargo in build/<crate>-<hash>.
+CARRYOVER_LOADER="$root/$(cd "$root" && ls -t target/$target/release/build/webview2-com-sys-*/out/x64/WebView2Loader.dll target/$target/release/build/webview2-com-sys/*/out/x64/WebView2Loader.dll 2>/dev/null | head -n 1)"
+[ "$CARRYOVER_LOADER" != "$root/" ] || { echo "WebView2Loader.dll wasn't built" >&2; exit 1; }
 export CARRYOVER_EXE CARRYOVER_LOADER
 cargo build --quiet --release --target $target --manifest-path installer/Cargo.toml
 mkdir -p "$(dirname "$out")"

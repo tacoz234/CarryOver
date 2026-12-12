@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Carryover App Store screenshots</title>
+<style>
+  :root {
+    --top: #ff9158;
+    --bottom: #f0533c;
+    --accent: #e0482d;
+    --ink: #1d1d1f;
+    --muted: #6e6e73;
+    --cream: #fff4ee;
+    /* One unit: 1% of the width on iPhone; on the squarer iPad, held back
+       so the layout still fits the height. */
+    --u: min(1vw, 0.52vh);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100vw; height: 100vh; overflow: hidden; }
+  body {
+    font-family: -apple-system, "SF Pro Display", system-ui, sans-serif;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+  }
+  .slide {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column; align-items: center;
+    padding: calc(var(--u) * 13) calc(var(--u) * 7) 0;
+    text-align: center;
+    overflow: hidden;
+  }
+  .coral { background: linear-gradient(180deg, var(--top), var(--bottom)); color: #fff; }
+  .cream { background: linear-gradient(180deg, #fff8f4, #ffe9dd); }
+  h1 {
+    font-size: calc(var(--u) * 9.4);
+    line-height: 1.04;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+  }
+  .cream h1 em { font-style: normal; color: var(--accent); }
+  p.sub {
+    margin-top: calc(var(--u) * 3.4);
+    font-size: calc(var(--u) * 4.3);
+    line-height: 1.3;
+    font-weight: 500;
+    max-width: calc(var(--u) * 82);
+  }
+  .cream p.sub { color: var(--muted); }
+  .coral p.sub { color: rgba(255, 255, 255, 0.9); }
+  .stage { flex: 1; width: 100%; position: relative; display: flex; align-items: center; justify-content: center; }
+
+  /* A phone, holding a real screenshot. */
+  .phone {
+    position: relative;
+    background: #0b0b0c;
+    padding: calc(var(--u) * 2.1);
+    border-radius: calc(var(--u) * 12.5);
+    box-shadow: 0 calc(var(--u) * 4) calc(var(--u) * 10) rgba(120, 40, 10, 0.28),
+      inset 0 0 0 calc(var(--u) * 0.5) #3a3a3c;
+  }
+  .phone img, .phone .screen { display: block; width: 100%; border-radius: calc(var(--u) * 10.4); }
+  .phone::before {
+    content: ""; position: absolute; z-index: 2;
+    top: calc(var(--u) * 4.2); left: 50%; transform: translateX(-50%);
+    width: 30%; height: calc(var(--u) * 7.2);
+    background: #0b0b0c; border-radius: calc(var(--u) * 4);
+  }
+  .tablet {
+    position: relative; background: #0b0b0c;
+    padding: calc(var(--u) * 2.4);
+    border-radius: calc(var(--u) * 7);
+    box-shadow: 0 calc(var(--u) * 4) calc(var(--u) * 10) rgba(120, 40, 10, 0.28),
+      inset 0 0 0 calc(var(--u) * 0.5) #3a3a3c;
+  }
+  .tablet img { display: block; width: 100%; border-radius: calc(var(--u) * 4.8); }
+
+  /* A laptop, holding the real computer window. */
+  .laptop { position: relative; width: calc(var(--u) * 92); }
+  .laptop .lid {
+    background: #1d1d1f; padding: calc(var(--u) * 2) calc(var(--u) * 2) calc(var(--u) * 2.6);
+    border-radius: calc(var(--u) * 3.2) calc(var(--u) * 3.2) 0 0;
+    box-shadow: inset 0 0 0 calc(var(--u) * 0.4) #4a4a4c;
+  }
+  .laptop .lid img { display: block; width: 100%; border-radius: calc(var(--u) * 0.6); }
+  .laptop .base {
+    height: calc(var(--u) * 2.8); margin: 0 calc(var(--u) * -3);
+    background: linear-gradient(180deg, #e3e3e8, #b9b9c0);
+    border-radius: 0 0 calc(var(--u) * 3) calc(var(--u) * 3);
+    box-shadow: 0 calc(var(--u) * 3) calc(var(--u) * 8) rgba(120, 40, 10, 0.25);
+  }
+  .laptop .base::before {
+    content: ""; display: block; margin: 0 auto; width: 16%; height: 40%;
+    background: #a9a9b0; border-radius: 0 0 calc(var(--u) * 1.4) calc(var(--u) * 1.4);
+  }
+
+  .chips { display: flex; flex-wrap: wrap; justify-content: center; gap: calc(var(--u) * 2.2); }
+  .chip {
+    display: flex; align-items: center; gap: calc(var(--u) * 1.6);
+    background: #fff; color: var(--ink);
+    font-size: calc(var(--u) * 3.6); font-weight: 600;
+    padding: calc(var(--u) * 2.2) calc(var(--u) * 3.6);
+    border-radius: 999px;
+    box-shadow: 0 calc(var(--u) * 0.8) calc(var(--u) * 2.5) rgba(120, 40, 10, 0.12);
+  }
+  .chip b {
+    display: grid; place-items: center;
+    width: calc(var(--u) * 5.6); height: calc(var(--u) * 5.6); border-radius: 50%;
+    background: linear-gradient(180deg, var(--top), var(--bottom)); color: #fff;
+    font-size: calc(var(--u) * 3.2);
+  }
+  .chip svg { width: calc(var(--u) * 5); height: calc(var(--u) * 5); color: var(--accent); }
+
+  /* Slide 1: the idea, drawn. */
+  .hero { width: calc(var(--u) * 100); height: calc(var(--u) * 132); position: relative; margin-top: calc(var(--u) * -4); }
+  .hero .mac {
+    position: absolute; left: calc(var(--u) * -6); top: calc(var(--u) * 4); width: calc(var(--u) * 78);
+  }
+  .hero .mac .lid { background: #1d1d1f; padding: calc(var(--u) * 1.6); border-radius: calc(var(--u) * 2.6) calc(var(--u) * 2.6) 0 0; }
+  .hero .mac .base { height: calc(var(--u) * 2.4); margin: 0 calc(var(--u) * -4); background: linear-gradient(180deg, #f2f2f5, #c9c9cf); border-radius: 0 0 calc(var(--u) * 2.4) calc(var(--u) * 2.4); box-shadow: 0 calc(var(--u) * 3) calc(var(--u) * 6) rgba(90, 20, 5, 0.3); }
+  .doc {
+    background: #fff; color: var(--ink); text-align: left;
+    border-radius: calc(var(--u) * 0.6);
+    height: calc(var(--u) * 48);
+    padding: calc(var(--u) * 4.2) calc(var(--u) * 5);
+    font-size: calc(var(--u) * 4); line-height: 1.55;
+  }
+  .doc .bar { display: flex; gap: calc(var(--u) * 1); margin: calc(var(--u) * -2.4) 0 calc(var(--u) * 3) calc(var(--u) * -2.4); }
+  .doc .bar i { width: calc(var(--u) * 1.6); height: calc(var(--u) * 1.6); border-radius: 50%; background: #ff5f57; }
+  .doc .bar i:nth-child(2) { background: #febc2e; } .doc .bar i:nth-child(3) { background: #28c840; }
+  .doc .line { height: calc(var(--u) * 1.5); background: #e6e6eb; border-radius: 99px; margin: calc(var(--u) * 2.1) 0; }
+  .doc mark { background: #ffd2bf; color: var(--ink); padding: 0 calc(var(--u) * 0.5); border-radius: calc(var(--u) * 0.5); font-weight: 600; }
+  .key {
+    position: absolute; left: calc(var(--u) * 6); top: calc(var(--u) * 21);
+    background: #fff; color: var(--ink); font-weight: 700;
+    font-size: calc(var(--u) * 4); padding: calc(var(--u) * 1.8) calc(var(--u) * 3.4);
+    border-radius: calc(var(--u) * 2.4);
+    box-shadow: 0 calc(var(--u) * 1.2) calc(var(--u) * 3) rgba(90, 20, 5, 0.3);
+  }
+  .key span { color: var(--muted); font-weight: 600; margin-left: calc(var(--u) * 1); }
+  .hero .iphone {
+    position: absolute; right: calc(var(--u) * -2); bottom: calc(var(--u) * 2); width: calc(var(--u) * 44);
+    background: #0b0b0c; padding: calc(var(--u) * 1.4); border-radius: calc(var(--u) * 7);
+    box-shadow: 0 calc(var(--u) * 3) calc(var(--u) * 8) rgba(90, 20, 5, 0.35);
+  }
+  .hero .iphone .screen {
+    height: calc(var(--u) * 86); background: #f2f2f7; border-radius: calc(var(--u) * 5.8);
+    padding: calc(var(--u) * 11) calc(var(--u) * 3.4) 0; text-align: left; color: var(--ink);
+    position: relative;
+  }
+  .hero .iphone .screen::before {
+    content: ""; position: absolute; top: calc(var(--u) * 2.4); left: 50%; transform: translateX(-50%);
+    width: 32%; height: calc(var(--u) * 3.6); background: #0b0b0c; border-radius: 99px;
+  }
+  .bubble {
+    background: #fff; border-radius: calc(var(--u) * 2.4);
+    padding: calc(var(--u) * 3); font-size: calc(var(--u) * 3.6); font-weight: 600; line-height: 1.35;
+    box-shadow: 0 calc(var(--u) * 0.4) calc(var(--u) * 1.6) rgba(0, 0, 0, 0.08);
+  }
+  .bubble small { display: block; color: var(--muted); font-weight: 500; font-size: calc(var(--u) * 2.8); margin-top: calc(var(--u) * 1.2); }
+  .paste {
+    display: inline-block; margin-top: calc(var(--u) * 3);
+    background: #1d1d1f; color: #fff; font-weight: 600; font-size: calc(var(--u) * 3.4);
+    padding: calc(var(--u) * 1.8) calc(var(--u) * 3.6); border-radius: calc(var(--u) * 1.8);
+  }
+  .dot-badge {
+    position: absolute; width: calc(var(--u) * 13); height: calc(var(--u) * 13); border-radius: 50%;
+    display: grid; place-items: center; background: #fff; color: var(--accent);
+    box-shadow: 0 calc(var(--u) * 1.4) calc(var(--u) * 3.6) rgba(90, 20, 5, 0.35);
+  }
+  .dot-badge svg { width: 54%; height: 54%; }
+  .hero .arc { position: absolute; left: calc(var(--u) * 14); top: calc(var(--u) * 62); width: calc(var(--u) * 48); height: calc(var(--u) * 34); overflow: visible; }
+
+  /* Slide 5: privacy. */
+  .shield {
+    width: calc(var(--u) * 30); height: calc(var(--u) * 30); border-radius: 50%;
+    background: rgba(255, 255, 255, 0.18); display: grid; place-items: center;
+    margin: calc(var(--u) * 9) 0 calc(var(--u) * 8);
+    box-shadow: 0 0 0 calc(var(--u) * 4) rgba(255, 255, 255, 0.1);
+  }
+  .shield div {
+    width: 74%; height: 74%; border-radius: 50%; background: #fff; color: var(--accent);
+    display: grid; place-items: center;
+  }
+  .shield svg { width: 52%; height: 52%; }
+  .cards { width: calc(var(--u) * 86); display: flex; flex-direction: column; gap: calc(var(--u) * 3.4); }
+  .card {
+    display: flex; align-items: center; gap: calc(var(--u) * 4); text-align: left;
+    background: #fff; color: var(--ink); border-radius: calc(var(--u) * 5);
+    padding: calc(var(--u) * 4.6) calc(var(--u) * 5);
+    box-shadow: 0 calc(var(--u) * 1.4) calc(var(--u) * 4) rgba(90, 20, 5, 0.22);
+  }
+  .card .icon {
+    flex: none; width: calc(var(--u) * 12); height: calc(var(--u) * 12); border-radius: 50%;
+    background: linear-gradient(180deg, var(--top), var(--bottom)); color: #fff;
+    display: grid; place-items: center;
+  }
+  .card .icon svg { width: 52%; height: 52%; }
+  .card h2 { font-size: calc(var(--u) * 4.6); font-weight: 700; }
+  .card p { font-size: calc(var(--u) * 3.5); color: var(--muted); margin-top: calc(var(--u) * 0.8); line-height: 1.3; }
+  .phone.overlay { position: absolute; width: calc(var(--u) * 46); left: calc(50% + var(--u) * 3); top: calc(var(--u) * 42); }
+</style>
+</head>
+<body>
+<template id="s1">
+  <div class="slide coral">
+    <h1>Copy here.<br>Paste there.</h1>
+    <p class="sub">Text and images, shared between your iPhone, iPad and computers.</p>
+    <div class="stage">
+      <div class="hero">
+        <div class="mac">
+          <div class="lid">
+            <div class="doc">
+              <div class="bar"><i></i><i></i><i></i></div>
+              <div class="line" style="width:72%"></div>
+              <mark>Good ideas travel.</mark>
+              <div class="line" style="width:88%"></div>
+              <div class="line" style="width:64%"></div>
+              <div class="line" style="width:80%"></div>
+              <div class="line" style="width:46%"></div>
+            </div>
+          </div>
+          <div class="base"></div>
+        </div>
+        <div class="key">⌘ C<span>Copy</span></div>
+        <svg class="arc" viewBox="0 0 100 100" fill="none" preserveAspectRatio="none">
+          <path d="M4 0 C 0 60, 40 100, 96 96" stroke="#fff" stroke-dasharray="3 9" stroke-linecap="round" vector-effect="non-scaling-stroke" style="stroke-width:calc(var(--u)*1.1)"/>
+        </svg>
+        <div class="iphone">
+          <div class="screen">
+            <div class="bubble">Good ideas travel.<small>From Home Mac · now</small></div>
+            <div class="paste">Paste</div>
+          </div>
+        </div>
+        <div class="dot-badge" style="left:calc(var(--u)*20); top:calc(var(--u)*82)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="4" width="11" height="15" rx="2"/><path d="M10 4V2.8h5V4"/><path d="M10 11h5M10 14.5h3.5"/></svg>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<template id="s2">
+  <div class="slide cream">
+    <h1>Copied there,<br><em>ready here</em></h1>
+    <p class="sub">Copy on your computer, open Carryover on your iPhone, and paste.</p>
+    <div class="stage" style="align-items:flex-start; padding-top:calc(var(--u)*9)">
+      <div class="DEVICE-FRAME"><img src="SCREENSHOT" alt=""></div>
+    </div>
+  </div>
+</template>
+
+<template id="s3">
+  <div class="slide cream">
+    <h1>Add a device<br>with <em>one scan</em></h1>
+    <p class="sub">Point your camera at the code on your computer and tap Join. No account needed.</p>
+    <div class="stage" style="display:block; margin-top:calc(var(--u)*9)">
+      <div class="laptop" style="margin-left:calc(50% - var(--u) * 46)"><div class="lid"><img src="captures/desktop-add.png" alt=""></div><div class="base"></div></div>
+      <div class="phone overlay"><img src="captures/iphone-join.png" alt=""></div>
+    </div>
+  </div>
+</template>
+
+<template id="s4">
+  <div class="slide cream">
+    <h1>Works with your<br><em>Mac, PC and Linux</em></h1>
+    <p class="sub">Install the free Carryover app on your computers and see every device in one place.</p>
+    <div class="stage" style="flex-direction:column; gap:calc(var(--u)*10)">
+      <div class="laptop"><div class="lid"><img src="captures/desktop-devices.png" alt=""></div><div class="base"></div></div>
+      <div class="chips">
+        <div class="chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/></svg>macOS</div>
+        <div class="chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/></svg>Windows</div>
+        <div class="chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/></svg>Linux</div>
+        <div class="chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/></svg>iPhone &amp; iPad</div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<template id="s5">
+  <div class="slide coral">
+    <h1>Private by design</h1>
+    <p class="sub">What you copy goes straight to your own devices, and nowhere else.</p>
+    <div class="shield"><div>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg>
+    </div></div>
+    <div class="cards">
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M2 9a15 15 0 0 1 20 0M5.5 12.5a10 10 0 0 1 13 0M9 16a5 5 0 0 1 6 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor"/></svg></div>
+        <div><h2>Stays on your network</h2><p>Clips travel directly between your devices, with no cloud service in between.</p></div>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg></div>
+        <div><h2>Encrypted</h2><p>Only devices you've added to your group can read them.</p></div>
+      </div>
+      <div class="card">
+        <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/><path d="M3 3l18 18"/></svg></div>
+        <div><h2>No account, no tracking</h2><p>No sign-up, no ads and no analytics.</p></div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script>
+  const params = new URLSearchParams(location.search);
+  const slide = params.get("slide") || "1";
+  const tablet = params.get("device") === "ipad";
+  let html = document.getElementById("s" + slide).innerHTML;
+  html = html.replace("DEVICE-FRAME", tablet ? "tablet" : "phone")
+    .replace("SCREENSHOT", params.get("screenshot") || "");
+  document.body.innerHTML = html;
+  // The phone keeps its proportions; size it to the space left.
+  const frame = document.querySelector(".stage > .phone:not(.overlay), .stage > .tablet");
+  if (frame) {
+    const stage = frame.parentElement.getBoundingClientRect();
+    frame.style.width = tablet ? "82vw" : "74vw";
+  }
+</script>
+</body>
+</html>

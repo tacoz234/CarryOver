@@ -24,12 +24,12 @@ Early release. Desktop apps include graphical setup and a main window; terminal 
 | Mac agent | Tested on macOS 27 with the real clipboard |
 | Windows agent | Runs on Windows 11; the window and updates aren't tested there yet |
 | Linux agent | x86_64 KDE Plasma/Bazzite: Windows-style popup, setup and lifecycle; see [verification](docs/linux-verification.md) |
-| iPhone app | Build with Xcode; syncs when opened. iPhone to Mac confirmed |
+| iPhone and iPad app | On the [App Store](https://apps.apple.com/app/id6833283899); syncs when opened |
 
 ### Before you install
 
-- Devices must be on the same local network. Carryover does not provide internet or remote-network syncing.
-- The iPhone app currently requires an Xcode build; there is no App Store download. It syncs when opened, rather than continuously in the background.
+- Devices must be on the same local network, or the same Tailscale network. Carryover does not sync over the internet.
+- The iPhone app syncs when opened, rather than continuously in the background.
 - Linux desktop support targets KDE Plasma/Bazzite with compatible runtime libraries. The current published package is x86_64; GNOME Wayland is not supported. See the [Linux guide](docs/linux.md).
 
 ## Install
@@ -39,21 +39,21 @@ Download from the [latest release](https://github.com/tacoz234/CarryOver/release
 - **Windows:** `Carryover-Setup.exe`. Open it and follow the setup wizard. It installs Carryover just for you, with no administrator needed, adds it to the Start menu and to Settings › Apps (where you can uninstall it), and starts it in the notification area.
 - **Mac:** `Carryover-Mac.dmg`. Open it, drag Carryover to Applications, and open it from there. The setup wizard adds it to the menu bar and, if you like, to your login items. The app isn't notarized yet, so the first time macOS blocks it: open **System Settings › Privacy & Security** and choose **Open Anyway**.
 
-**Linux (KDE Plasma/Bazzite, x86_64):** download `Carryover-Linux-x86_64.tar.gz` from the latest release, extract it, and open `Carryover/copyblip` for the setup wizard. See [Linux setup](docs/linux.md) for dependencies and [verification](docs/linux-verification.md) for tested behavior.
+**Linux (KDE Plasma/Bazzite, x86_64):** download `Carryover-Linux-x86_64.tar.gz` from the latest release, extract it, and open `Carryover/carryover` for the setup wizard. See [Linux setup](docs/linux.md) for dependencies and [verification](docs/linux-verification.md) for tested behavior.
 
 The wizard asks whether this is your first device. If it is, it starts a group and shows a QR code for adding the next one. If not, paste the invite link from a device that already has Carryover (**Add a Device**, then **Show Link**).
 
-For the iPhone, open `ios/CopyBlip.xcodeproj` in Xcode and run it on your phone, then follow the setup wizard. Join your other devices by scanning their QR code inside Carryover or pasting an invite link, or start a new group on your iPhone. See the [setup guide](docs/iphone-setup.md) for permissions. Opening the app sends your iPhone clipboard if you copied something new, and otherwise gets the latest copy from your other devices. Its main screen shows the devices you sync with and a Recent list of what you sent and received; tap an item to copy it again.
+For the iPhone or iPad, get Carryover from the [App Store](https://apps.apple.com/app/id6833283899), then follow the setup wizard. To build it yourself instead, open `ios/CopyBlip.xcodeproj` in Xcode. Join your other devices by scanning their QR code inside Carryover or pasting an invite link, or start a new group on your iPhone. See the [setup guide](docs/iphone-setup.md) for permissions. Opening the app sends your iPhone clipboard if you copied something new, and otherwise gets the latest copy from your other devices. Its main screen shows the devices you sync with and a Recent list of what you sent and received; tap an item to copy it again.
 
 ## Build it
 
 Build from `desktop/` with `cargo build --release`. The program also works from a terminal:
 
 ```sh
-copyblip init          # first device, prints a pairing code
-copyblip join          # other computers, asks for the invite link or code
-copyblip invite        # shows a QR code to scan with an iPhone
-copyblip run           # on every computer
+carryover init         # first device, prints a pairing code
+carryover join         # other computers, asks for the invite link or code
+carryover invite       # shows a QR code to scan with an iPhone
+carryover run          # on every computer
 ```
 
 Build the installation packages with:
@@ -81,7 +81,7 @@ Devices discover each other automatically on the same local network, whether con
 
 The pairing code is the group's only secret, so treat it like a password. Anyone who has it can read everything the group copies.
 
-On Windows, allow `copyblip` through the firewall when asked. On macOS, choose Always Allow if asked about clipboard access.
+On Windows, allow Carryover through the firewall when asked. On macOS, choose Always Allow if asked about clipboard access.
 
 ## Docs
 

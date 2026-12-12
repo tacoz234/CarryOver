@@ -68,9 +68,10 @@ def click(name, role="push button", partial=False):
     return n
 
 
-def control(command):
-    with socket.create_connection(("127.0.0.1", 47821), timeout=2) as sock:
-        sock.sendall((command + "\n").encode())
+def control(config_dir, command):
+    port_text, token = (Path(config_dir) / "control").read_text().split()
+    with socket.create_connection(("127.0.0.1", int(port_text)), timeout=2) as sock:
+        sock.sendall(f"{token} {command}\n".encode())
         assert sock.recv(100).startswith(b"ok")
 
 
@@ -119,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix="carryover-desktop-") as tmp:
     opener.chmod(0o755)
     env["PATH"] = str(root / "bin") + ":" + env["PATH"]
     config = root / "custom profile/CopyBlip/config.json"
-    installed = root / "data/Carryover/copyblip"
+    installed = root / "data/Carryover/carryover"
     login = root / "config/autostart/com.coledeterman.carryover.desktop"
     log = (root / "desktop.log").open("w+")
     process = subprocess.Popen([binary, "--config-dir", str(config.parent)], env=env, stdout=log, stderr=log)
@@ -194,7 +195,9 @@ with tempfile.TemporaryDirectory(prefix="carryover-desktop-") as tmp:
         wait(lambda: not visible_panel(), "Escape dismisses popup")
         activate()
         wait(visible_panel, "popup reopens")
-        main_id = subprocess.check_output(["xdotool", "search", "--name", "^Carryover$"]).splitlines()[0]
+        # Only visible windows: xdotool matches names ignoring case, and GTK
+        # gives a hidden window the program's name, carryover.
+        main_id = subprocess.check_output(["xdotool", "search", "--onlyvisible", "--name", "^Carryover$"]).splitlines()[0]
         subprocess.run(["xdotool", "windowactivate", main_id], check=True, timeout=3)
         wait(lambda: not visible_panel(), "focus loss dismisses popup")
         print("PASS: shared popup, left/right activation, pause, toggle, Escape, focus dismissal", flush=True)
@@ -279,8 +282,8 @@ with tempfile.TemporaryDirectory(prefix="carryover-desktop-") as tmp:
         print("PASS: graphical uninstall stops agent, removes launcher/login item, retains pairing", flush=True)
     finally:
         try:
-            control("quit")
-        except OSError:
+            control(config.parent, "quit")
+        except (OSError, ValueError):
             pass
         if process.poll() is None:
             process.terminate()

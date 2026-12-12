@@ -2,6 +2,14 @@
 import CryptoKit
 import Foundation
 
+public func isValidClipID(_ id: String) -> Bool {
+    let bytes = id.utf8
+    return (1...64).contains(bytes.count) && bytes.allSatisfy {
+        (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0)
+            || (UInt8(ascii: "a")...UInt8(ascii: "f")).contains($0)
+    }
+}
+
 /// A device a computer knows about, for showing who's online.
 public struct Presence: Codable, Equatable, Sendable {
     public let device: String
@@ -28,8 +36,9 @@ public struct Presence: Codable, Equatable, Sendable {
         device = try c.decode(String.self, forKey: .device)
         name = try c.decode(String.self, forKey: .name)
         connected = try c.decode(Bool.self, forKey: .connected)
-        // Seconds since 1970, as computers send it.
-        lastSeen = Date(timeIntervalSince1970: try c.decode(Double.self, forKey: .lastSeen))
+        // Seconds since 1970, as computers send it. Kept in range, so a bad
+        // value can't trap when it's sent on as a UInt64.
+        lastSeen = Date(timeIntervalSince1970: Self.seconds(try c.decode(Double.self, forKey: .lastSeen)))
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -37,19 +46,80 @@ public struct Presence: Codable, Equatable, Sendable {
         try c.encode(device, forKey: .device)
         try c.encode(name, forKey: .name)
         try c.encode(connected, forKey: .connected)
-        try c.encode(UInt64(max(0, lastSeen.timeIntervalSince1970)), forKey: .lastSeen)
+        try c.encode(UInt64(Self.seconds(lastSeen.timeIntervalSince1970)), forKey: .lastSeen)
+    }
+
+    /// Clamps to 1970 through 2106, which always fits the desktop's u64.
+    static func seconds(_ value: Double) -> Double {
+        value.isFinite ? min(max(0, value), Double(UInt32.max)) : 0
+    }
+
+    /// At most `maxKnownDevices`, keeping the first ones, with IDs no longer
+    /// than `maxDeviceIDBytes` and names cut to `maxDeviceNameBytes`. Keeps a
+    /// hello well under `maxHelloFrame`, however much peers reported.
+    public static func fitting(_ devices: [Presence]) -> [Presence] {
+        Array(devices.lazy.filter(\.hasValidID).map(\.clipped).prefix(maxKnownDevices))
+    }
+
+    var hasValidID: Bool { isValidDeviceID(device) }
+
+    var clipped: Presence {
+        Presence(device: device, name: clippedDeviceName(name), connected: connected, lastSeen: lastSeen)
+    }
+}
+
+/// How many devices a hello lists. Matches the desktop's mDNS dialer cap.
+public let maxKnownDevices = 64
+/// Device IDs are UUIDs, so anything much longer isn't one.
+public let maxDeviceIDBytes = 128
+public let maxDeviceNameBytes = 256
+
+public func isValidDeviceID(_ id: String) -> Bool {
+    (1...maxDeviceIDBytes).contains(id.utf8.count)
+}
+
+/// Cuts `name` to at most `maxDeviceNameBytes` of UTF-8, on a character boundary.
+public func clippedDeviceName(_ name: String) -> String {
+    guard name.utf8.count > maxDeviceNameBytes else { return name }
+    var result = ""
+    var bytes = 0
+    for character in name {
+        bytes += character.utf8.count
+        guard bytes <= maxDeviceNameBytes else { break }
+        result.append(character)
+    }
+    return result
+}
+
+/// The device that copied a clip. Computers from 0.4.2 on pass it along with
+/// the clip, so the right one gets the credit however the clip got here.
+public struct Origin: Codable, Equatable, Sendable {
+    public let device: String
+    public let name: String
+
+    public init(device: String, name: String) {
+        self.device = device
+        self.name = name
+    }
+
+    /// Nil unless well formed. Anyone in the group could say anything here,
+    /// so it's only ever used as a label.
+    var checked: Origin? {
+        guard isValidDeviceID(device), !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return Origin(device: device, name: clippedDeviceName(name))
     }
 }
 
 public enum Message: Equatable, Sendable {
     /// Each side lists the other devices it knows about.
     case hello(device: String, name: String, devices: [Presence] = [], binary: Bool = false)
-    case blob(id: String, size: Int)
+    case blob(id: String, size: Int, from: Origin? = nil)
     case ack(id: String)
     case failed(id: String)
     case empty
-    case clip(id: String, text: String)
-    case image(id: String, png: Data)
+    /// `from` is who copied it. Versions before 0.4.2 leave it out.
+    case clip(id: String, text: String, from: Origin? = nil)
+    case image(id: String, png: Data, from: Origin? = nil)
     case latest
     /// A computer's devices changed while connected.
     case devices([Presence])
@@ -64,10 +134,10 @@ public enum Content: Equatable, Sendable {
     /// PNG bytes.
     case image(Data)
 
-    func message(id: String) -> Message {
+    func message(id: String, from: Origin? = nil) -> Message {
         switch self {
-        case let .text(text): .clip(id: id, text: text)
-        case let .image(png): .image(id: id, png: png)
+        case let .text(text): .clip(id: id, text: text, from: from)
+        case let .image(png): .image(id: id, png: png, from: from)
         }
     }
 
@@ -80,7 +150,7 @@ public enum Content: Equatable, Sendable {
 }
 
 extension Message: Codable {
-    private enum Keys: String, CodingKey { case t, device, name, id, text, png, devices, binary, size }
+    private enum Keys: String, CodingKey { case t, device, name, id, text, png, devices, binary, size, from }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -96,15 +166,15 @@ extension Message: Codable {
         case "blob":
             let size = try c.decode(Int.self, forKey: .size)
             guard (1...maxImage).contains(size) else { throw ProtocolError.badFrameLength(size) }
-            self = .blob(id: try c.decode(String.self, forKey: .id), size: size)
+            self = .blob(id: try c.decode(String.self, forKey: .id), size: size, from: Self.origin(c))
         case "ack": self = .ack(id: try c.decode(String.self, forKey: .id))
         case "failed": self = .failed(id: try c.decode(String.self, forKey: .id))
         case "empty": self = .empty
         case "clip":
-            self = .clip(id: try c.decode(String.self, forKey: .id), text: try c.decode(String.self, forKey: .text))
+            self = .clip(id: try c.decode(String.self, forKey: .id), text: try c.decode(String.self, forKey: .text), from: Self.origin(c))
         case "image":
             // JSONDecoder reads Data as base64, matching the desktop.
-            self = .image(id: try c.decode(String.self, forKey: .id), png: try c.decode(Data.self, forKey: .png))
+            self = .image(id: try c.decode(String.self, forKey: .id), png: try c.decode(Data.self, forKey: .png), from: Self.origin(c))
         case "latest": self = .latest
         case "devices": self = .devices(try c.decode([Presence].self, forKey: .devices))
         case "ping": self = .ping
@@ -112,10 +182,16 @@ extension Message: Codable {
         }
     }
 
+    /// A malformed `from` is dropped rather than losing the clip.
+    private static func origin(_ c: KeyedDecodingContainer<Keys>) -> Origin? {
+        ((try? c.decodeIfPresent(Origin.self, forKey: .from)) ?? nil)?.checked
+    }
+
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: Keys.self)
         switch self {
-        case let .blob(id, size):
+        case let .blob(id, size, from):
+            try c.encodeIfPresent(from, forKey: .from)
             try c.encode("blob", forKey: .t)
             try c.encode(id, forKey: .id)
             try c.encode(size, forKey: .size)
@@ -129,14 +205,16 @@ extension Message: Codable {
             try c.encode(device, forKey: .device)
             try c.encode(name, forKey: .name)
             if !devices.isEmpty { try c.encode(devices, forKey: .devices) }
-        case let .clip(id, text):
+        case let .clip(id, text, from):
             try c.encode("clip", forKey: .t)
             try c.encode(id, forKey: .id)
             try c.encode(text, forKey: .text)
-        case let .image(id, png):
+            try c.encodeIfPresent(from, forKey: .from)
+        case let .image(id, png, from):
             try c.encode("image", forKey: .t)
             try c.encode(id, forKey: .id)
             try c.encode(png, forKey: .png)
+            try c.encodeIfPresent(from, forKey: .from)
         case .latest: try c.encode("latest", forKey: .t)
         case let .devices(devices):
             try c.encode("devices", forKey: .t)
@@ -227,6 +305,9 @@ public enum Handshake {
 /// Matches the desktop's limits. Leaves room for legacyMaxImage in base64, and
 /// maxText after JSON escaping, which can grow text up to sixfold.
 public let maxFrame = 24 * 1024 * 1024
+/// Limit for the first frame, the peer's hello, which arrives before the peer
+/// has proven it holds the group key. Matches the desktop.
+public let maxHelloFrame = 256 * 1024
 public let maxText = 1024 * 1024
 public let maxImage = 100 * 1024 * 1024
 let legacyMaxImage = 16 * 1024 * 1024
@@ -263,9 +344,9 @@ public struct Opener: Sendable {
     let key: SymmetricKey
     var counter: UInt64 = 0
 
-    public static func frameLength(header: Data) throws -> Int {
+    public static func frameLength(header: Data, limit: Int = maxFrame) throws -> Int {
         let length = Int(header.reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
-        guard header.count == 4, (tagLength...maxFrame).contains(length) else {
+        guard header.count == 4, (tagLength...min(limit, maxFrame)).contains(length) else {
             throw ProtocolError.badFrameLength(length)
         }
         return length

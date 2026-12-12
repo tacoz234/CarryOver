@@ -4,4 +4,7 @@ set -eu
 : "${HOME:?HOME is required}"
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 case "$data" in /*) ;; *) data="$HOME/.local/share" ;; esac
-exec "$data/Carryover/copyblip" uninstall "$@"
+# Copies installed by 0.4.1 or earlier are named copyblip.
+program="$data/Carryover/carryover"
+[ -x "$program" ] || program="$data/Carryover/copyblip"
+exec "$program" uninstall "$@"

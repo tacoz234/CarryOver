@@ -76,25 +76,27 @@ fn negotiated_peer_gets_empty_failure_ack_and_lossless_chunks() {
     ));
     sender.send(&mut stream, &Message::Latest).unwrap();
     assert_eq!(next(&mut receiver, &mut stream).unwrap(), Message::Empty);
-    let id = String::from("photo");
+    let id = String::from("af");
     let clip = Message::Clip {
-        id: "retry".into(),
+        from: None,
+        id: "ab".into(),
         text: "hello".into(),
     };
     desktop.hub.set_paused(true);
     sender.send(&mut stream, &clip).unwrap();
     assert_eq!(
         next(&mut receiver, &mut stream).unwrap(),
-        Message::Failed { id: "retry".into() }
+        Message::Failed { id: "ab".into() }
     );
     desktop.hub.set_paused(false);
     sender.send(&mut stream, &clip).unwrap();
     assert_eq!(
         next(&mut receiver, &mut stream).unwrap(),
-        Message::Ack { id: "retry".into() }
+        Message::Ack { id: "ab".into() }
     );
     assert_eq!(desktop.clipboard.current().as_deref(), Some("hello"));
     let image = Message::Image {
+        from: None,
         id: id.clone(),
         png: vec![137; 262_151],
     };
@@ -104,7 +106,7 @@ fn negotiated_peer_gets_empty_failure_ack_and_lossless_chunks() {
         Message::Ack { id: id.clone() }
     );
     sender.send(&mut stream, &Message::Latest).unwrap();
-    let Message::Blob { id: got, size } = next(&mut receiver, &mut stream).unwrap() else {
+    let Message::Blob { id: got, size, .. } = next(&mut receiver, &mut stream).unwrap() else {
         panic!()
     };
     assert_eq!(got, id);
@@ -112,6 +114,19 @@ fn negotiated_peer_gets_empty_failure_ack_and_lossless_chunks() {
         receiver.receive_blob(&mut stream, size).unwrap(),
         vec![137; 262_151]
     );
+}
+
+#[test]
+fn dialing_skips_addresses_that_are_not_in_the_group() {
+    // As when an invite lists an address that, on this network, is this
+    // computer or a computer in another group.
+    let (a, b, stranger) = (node("a", KEY), node("b", KEY), node("x", [42; 32]));
+    a.hub.dial(Arc::new(Mutex::new(vec![
+        a.address.to_string(),
+        stranger.address.to_string(),
+        b.address.to_string(),
+    ])));
+    wait_for("connection past the first two", || b.hub.peer_count() == 1);
 }
 
 #[test]
@@ -350,8 +365,9 @@ fn a_clip_from_the_phone_reaches_every_device() {
     wait_for("connection", || b.hub.peer_count() == 1);
     let (mut stream, mut sealer, _) = phone(&b);
     let clip = Message::Clip {
-        id: "from-phone".into(),
+        id: "a1".into(),
         text: "copied on iPhone".into(),
+        from: None,
     };
     sealer.send(&mut stream, &clip).unwrap();
     wait_for_clip(&b, "copied on iPhone");
@@ -375,8 +391,9 @@ fn a_device_that_missed_a_clip_gets_it_when_the_phone_sends_it_again() {
     // The phone reaches only b, which already has it.
     let (mut stream, mut sealer, _) = phone(&b);
     let resend = Message::Clip {
-        id: "resend".into(),
+        id: "a2".into(),
         text: "copied while c was away".into(),
+        from: None,
     };
     sealer.send(&mut stream, &resend).unwrap();
     wait_for_clip(&c, "copied while c was away");
@@ -401,17 +418,23 @@ fn text_already_on_the_clipboard_is_not_rewritten() {
     let (mut stream, mut sealer, mut opener) = phone(&b);
     wait_for("phone", || b.hub.peer_count() == 2);
     let echo = Message::Clip {
-        id: "echo".into(),
+        id: "a3".into(),
         text: "same text".into(),
+        from: None,
     };
     sealer.send(&mut stream, &echo).unwrap();
     settle();
     assert_eq!(b.clipboard.writes(), 1);
     assert_eq!(a.clipboard.writes(), 1);
 
-    // It still counts as the latest clip, so the phone sees itself as up to date.
+    // It still counts as the latest clip, so the phone sees itself as up to
+    // date. It's the same copy, so a, which copied it, keeps the credit.
     sealer.send(&mut stream, &Message::Latest).unwrap();
-    assert_eq!(next(&mut opener, &mut stream).unwrap(), echo);
+    let Message::Clip { id, text, from } = next(&mut opener, &mut stream).unwrap() else {
+        panic!("expected a clip");
+    };
+    assert_eq!((id.as_str(), text.as_str()), ("a3", "same text"));
+    assert_eq!(from.map(|origin| origin.device).as_deref(), Some("a"));
 }
 
 #[test]
@@ -444,8 +467,9 @@ fn unknown_message_types_keep_the_connection() {
         .send(
             &mut stream,
             &Message::Clip {
-                id: "after".into(),
+                id: "a4".into(),
                 text: "still connected".into(),
+                from: None,
             },
         )
         .unwrap();

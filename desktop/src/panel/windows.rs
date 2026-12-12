@@ -16,7 +16,7 @@ use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window as TaoWindow, WindowBuilder, WindowId};
 use windows::Win32::Foundation::HWND;
-use wry::{WebView, WebViewBuilder};
+use wry::WebView;
 
 const PAGE: &str = include_str!("../panel.html");
 const WIDTH: f64 = 340.0;
@@ -63,14 +63,12 @@ impl Panel {
         never_activate(&window);
         *HOOK_PROXY.lock().unwrap() = Some(proxy.clone());
         PANEL_HWND.store(window.hwnd(), Ordering::Relaxed);
-        let webview = WebViewBuilder::new()
-            .with_html(PAGE)
-            .with_background_color(BACKGROUND)
-            .with_devtools(cfg!(debug_assertions))
-            .with_ipc_handler(move |request| {
-                let _ = proxy.send_event(UserEvent::Panel(request.into_body()));
-            })
-            .build(&window)?;
+        let webview = crate::window::app_webview(PAGE, move |body| {
+            let _ = proxy.send_event(UserEvent::Panel(body));
+        })
+        .with_background_color(BACKGROUND)
+        .with_devtools(cfg!(debug_assertions))
+        .build(&window)?;
         Ok(Self {
             window,
             webview,
@@ -141,7 +139,7 @@ impl Panel {
 
     /// The page reports its height after drawing, so the panel fits it.
     pub fn set_height(&mut self, height: f64) {
-        let height = height.clamp(120.0, 720.0);
+        let height = crate::panel::panel_height(height);
         if (height - self.height).abs() < 1.0 {
             return;
         }
@@ -209,14 +207,13 @@ impl Panel {
         let (left, top) = (monitor.position().x as f64, monitor.position().y as f64);
         let (screen_width, screen_height) =
             (monitor.size().width as f64, monitor.size().height as f64);
-        let (width, height, gap) = (WIDTH * scale, self.height * scale, GAP * scale);
-        let center = x + anchor.size.width as f64 / 2.0;
-        let px = (center - width / 2.0).clamp(left + gap, left + screen_width - width - gap);
-        let py = if y > top + screen_height / 2.0 {
-            y - height - gap
-        } else {
-            y + anchor.size.height as f64 + gap
-        };
+        let gap = GAP * scale;
+        let (px, py) = crate::panel::windows_position(
+            (x, y, anchor.size.width as f64, anchor.size.height as f64),
+            (left, top, screen_width, screen_height),
+            (WIDTH * scale, self.height * scale),
+            gap,
+        );
         self.window
             .set_outer_position(PhysicalPosition::new(px, py));
     }

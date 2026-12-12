@@ -1,7 +1,7 @@
 #!/bin/sh
 # Real clipboard smoke test, isolated from the user's clipboard with xvfb-run.
 set -eu
-binary=${1:-target/debug/copyblip}
+binary=${1:-target/debug/carryover}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 unset WAYLAND_DISPLAY

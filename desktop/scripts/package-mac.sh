@@ -16,7 +16,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 app="$work/Carryover.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/copyblip "$app/Contents/MacOS/copyblip"
+# Still named copyblip inside the app: login items from earlier versions run
+# this exact path, and dragging a new copy over the old app keeps it.
+cp target/release/carryover "$app/Contents/MacOS/copyblip"
 
 # The icon, from the 1024px rounded one, at every size macOS asks for.
 iconset="$work/Carryover.iconset"

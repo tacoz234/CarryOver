@@ -10,7 +10,7 @@ use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::unix::{WindowBuilderExtUnix, WindowExtUnix};
 use tao::window::{Window as TaoWindow, WindowBuilder, WindowId};
-use wry::{WebView, WebViewBuilder};
+use wry::WebView;
 
 const WIDTH: f64 = 340.0;
 
@@ -50,13 +50,11 @@ impl Panel {
                 }
                 gtk::glib::Propagation::Proceed
             });
-        let builder = WebViewBuilder::new()
-            .with_html(include_str!("../panel.html"))
-            .with_background_color((36, 36, 36, 255))
-            .with_devtools(cfg!(debug_assertions))
-            .with_ipc_handler(move |request| {
-                let _ = proxy.send_event(UserEvent::Panel(request.into_body()));
-            });
+        let builder = crate::window::app_webview(include_str!("../panel.html"), move |body| {
+            let _ = proxy.send_event(UserEvent::Panel(body));
+        })
+        .with_background_color((36, 36, 36, 255))
+        .with_devtools(cfg!(debug_assertions));
         let webview = crate::window::build_webview(builder, &window)?;
         Ok(Self {
             window,

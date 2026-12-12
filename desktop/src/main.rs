@@ -11,7 +11,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
-#[command(version, about = "Shared clipboard across your devices")]
+#[command(
+    name = "carryover",
+    version,
+    about = "Shared clipboard across your devices"
+)]
 struct Cli {
     /// Where to keep this device's config
     #[arg(long, global = true)]
@@ -45,7 +49,7 @@ enum Command {
         /// Use a private pasteboard instead of the real clipboard (macOS, for testing)
         #[arg(long)]
         pasteboard: Option<String>,
-        /// Run in the background and log to copyblip.log (Windows/Linux)
+        /// Run in the background and log to the config folder (Windows/Linux)
         #[arg(long)]
         background: bool,
         /// Show an icon in the menu bar (macOS) or system tray (Windows/Linux)
@@ -86,7 +90,7 @@ enum Command {
         key: PathBuf,
     },
     /// For publishing: write a signed manifest.json for the programs in a
-    /// folder, named copyblip-<platform>[.exe]
+    /// folder, named carryover-<platform>[.exe]
     #[command(hide = true)]
     ReleaseManifest {
         #[arg(long)]
@@ -235,7 +239,7 @@ fn launch(dir: PathBuf) -> Result<()> {
             dir,
         });
     }
-    if control::send(Command::Open) {
+    if control::send(&dir, Command::Open) {
         return Ok(());
     }
     // Not running, as after Quit: start it with its window open.
@@ -312,10 +316,10 @@ fn main() -> Result<()> {
     };
     match command {
         Command::Init { force } => {
-            let config = Config::new(&rand::random());
+            let config = Config::new(&rand::random()).with_saved_device(&dir);
             config.save(&dir, force)?;
             println!(
-                "New group created. Run `copyblip join` on your other devices with this code:"
+                "New group created. Run `carryover join` on your other devices with this code:"
             );
             println!("{}", config.pairing_code());
         }
@@ -323,16 +327,16 @@ fn main() -> Result<()> {
             eprintln!("Paste the invite link or pairing code, then press Enter:");
             let mut code = String::new();
             std::io::stdin().read_line(&mut code)?;
-            let config = Config::from_invite(&code)?;
+            let config = Config::from_invite(&code)?.with_saved_device(&dir);
             config.save(&dir, force)?;
-            println!("Joined. Start syncing with `copyblip run`.");
+            println!("Joined. Start syncing with `carryover run`.");
         }
         Command::PairingCode => println!("{}", Config::load(&dir)?.pairing_code()),
         Command::Invite => {
             let link = Config::load(&dir)?.invite_link();
             println!("{}", qr(&link)?);
             println!("On an iPhone, scan this with the Camera app and tap the Carryover link.");
-            println!("On a computer, run `copyblip join` and paste this link:\n{link}");
+            println!("On a computer, run `carryover join` and paste this link:\n{link}");
             println!(
                 "Anyone with this code can read what you copy, so only share it with your own devices."
             );
@@ -363,6 +367,9 @@ fn main() -> Result<()> {
                 detach_console(&dir.join("copyblip.log"))?;
             }
             let config = Config::load(&dir)?;
+            // Backfill the device-id sidecar on upgraded installs so it is
+            // already in place if config.json is later removed.
+            let _ = config.keep_device_id(&dir);
             let key = config.key()?;
             let clipboard = open_clipboard(pasteboard)?;
             if let Some(note) = clipboard.startup_note() {
@@ -376,6 +383,13 @@ fn main() -> Result<()> {
                 name.unwrap_or_else(device_name),
                 clipboard,
             );
+            // Load saved devices, tombstones, and history before accepting or
+            // initiating any peer connections so early hellos don't race with
+            // an empty device book.
+            if tray {
+                hub.remember_devices(dir.join("devices.json"));
+                hub.keep_history(dir.join("history"));
+            }
             if !config.pairing_addresses.is_empty() {
                 hub.dial(Arc::new(std::sync::Mutex::new(
                     config.pairing_addresses.clone(),
@@ -391,10 +405,8 @@ fn main() -> Result<()> {
                     .join("Library/Logs/CopyBlip.log");
                 #[cfg(any(windows, target_os = "linux"))]
                 let log = dir.join("copyblip.log");
-                hub.remember_devices(dir.join("devices.json"));
-                hub.keep_history(dir.join("history"));
-                let app = copyblip::app::App::start(hub, dir, config, log)?;
-                copyblip::tray::run(app, window);
+                let app = copyblip::app::App::start(hub, dir.clone(), config, log)?;
+                copyblip::tray::run(app, &dir, window);
             }
             loop {
                 std::thread::park();
@@ -437,11 +449,11 @@ fn main() -> Result<()> {
                     "Uninstall Carryover",
                     "Remove Carryover from this PC?
 
-This PC stays in your group, so                      installing Carryover again picks up where it left off.",
+This PC stays in your group, so installing Carryover again picks up where it left off.",
                     true,
                 );
                 if sure {
-                    match copyblip::install::uninstall() {
+                    match copyblip::install::uninstall_in(&dir) {
                         Ok(()) => {
                             copyblip::setup::message(
                                 "Uninstall Carryover",
@@ -462,7 +474,7 @@ This PC stays in your group, so                      installing Carryover again 
                     "Remove Carryover from this computer?\n\nYour group and clipboard history will be kept for reinstalling.",
                     true,
                 ) {
-                    match copyblip::linux_install::uninstall() {
+                    match copyblip::linux_install::uninstall_in(&dir) {
                         Ok(()) => {
                             copyblip::setup::message(
                                 "Uninstall Carryover",
@@ -510,7 +522,7 @@ This PC stays in your group, so                      installing Carryover again 
             for entry in std::fs::read_dir(&folder)? {
                 let name = entry?.file_name().to_string_lossy().into_owned();
                 let Some(platform) = name
-                    .strip_prefix("copyblip-")
+                    .strip_prefix("carryover-")
                     .map(|rest| rest.trim_end_matches(".exe").to_owned())
                 else {
                     continue;
@@ -526,7 +538,7 @@ This PC stays in your group, so                      installing Carryover again 
                 );
             }
             if files.is_empty() {
-                bail!("no copyblip-<platform> programs in {}", folder.display());
+                bail!("no carryover-<platform> programs in {}", folder.display());
             }
             let manifest = serde_json::to_vec_pretty(&update::Manifest {
                 version,

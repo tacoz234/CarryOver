@@ -4,7 +4,31 @@ import Network
 public struct Received: Equatable, Sendable {
     public let id: String
     public let content: Content
+    /// Who copied it.
     public let from: String
+    public let fromDevice: String?
+    /// The computer that sent it here, which may not be the one that copied it.
+    public let via: String
+    public let viaDevice: String?
+
+    init(id: String, content: Content, from: String, fromDevice: String? = nil, via: String? = nil, viaDevice: String? = nil) {
+        self.id = id
+        self.content = content
+        self.from = from
+        self.fromDevice = fromDevice
+        self.via = via ?? from
+        self.viaDevice = via == nil ? fromDevice : viaDevice
+    }
+
+    /// Credits `origin` when the computer said who copied it. Computers before
+    /// 0.4.2 don't, so the best guess is the one that answered.
+    init(id: String, content: Content, origin: Origin?, peer: PeerConnection) {
+        self.init(
+            id: id, content: content,
+            from: origin?.name ?? peer.peerName, fromDevice: origin?.device ?? peer.peerDevice,
+            via: peer.peerName, viaDevice: peer.peerDevice
+        )
+    }
 }
 
 public struct Sent: Equatable, Sendable {
@@ -22,10 +46,13 @@ public struct Seen: Equatable, Sendable {
     public let devices: [Presence]
     /// Device IDs of the computers reached, by name.
     public let reachedIDs: [String: String]
+    /// Names of the computers reached, by device ID.
+    public let reachedDevices: [String: String]
 
-    init(reached: [String], reports: [[Presence]], reachedIDs: [String: String] = [:]) {
+    init(reached: [String], reports: [[Presence]], reachedIDs: [String: String] = [:], reachedDevices: [String: String] = [:]) {
         self.reached = reached
         self.reachedIDs = reachedIDs
+        self.reachedDevices = reachedDevices
         var merged: [String: Presence] = [:]
         for report in reports.joined() {
             guard let existing = merged[report.device] else {
@@ -46,7 +73,8 @@ public struct Seen: Equatable, Sendable {
         self.init(
             reached: reached.map(\.name),
             reports: reached.map(\.reported),
-            reachedIDs: Dictionary(reached.map { ($0.name, $0.device) }, uniquingKeysWith: { first, _ in first })
+            reachedIDs: Dictionary(reached.map { ($0.name, $0.device) }, uniquingKeysWith: { first, _ in first }),
+            reachedDevices: Dictionary(reached.map { ($0.device, $0.name) }, uniquingKeysWith: { first, _ in first })
         )
     }
 
@@ -66,14 +94,12 @@ public struct Address: Codable, Hashable, Sendable {
         self.port = port
     }
 
-    /// Invites only carry IPv4 LAN endpoints, never public servers or URLs.
+    /// Invites only carry IPv4 LAN or mesh VPN endpoints, never public servers or URLs.
     public init?(inviteEndpoint: String) {
         let parts = inviteEndpoint.split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count == 2, let port = UInt16(parts[1]), port > 0,
               let ip = IPv4Address(String(parts[0])) else { return nil }
-        let bytes = Array(ip.rawValue)
-        guard bytes[0] == 10 || (bytes[0] == 172 && (16...31).contains(bytes[1]))
-            || (bytes[0] == 192 && bytes[1] == 168) || (bytes[0] == 169 && bytes[1] == 254) else { return nil }
+        guard isSharedRangeIPv4(Array(ip.rawValue)) else { return nil }
         self.init(host: String(parts[0]), port: port)
     }
 
@@ -109,7 +135,7 @@ public struct SyncClient: Sendable {
         self.device = device
         self.name = name
         self.remembered = remembered
-        self.known = known
+        self.known = Presence.fitting(known)
         self.endpoints = endpoints ?? { await Discovery.find(group: group) }
     }
 
@@ -128,10 +154,11 @@ public struct SyncClient: Sendable {
         if case let .image(bytes) = content, bytes.isEmpty { throw SyncError.tooLarge }
         let limit = if case .image = content { maxImage } else { maxText }
         guard content.byteCount <= limit else { throw SyncError.tooLarge }
+        if case let .text(text) = content, isInviteLink(text) { throw SyncError.inviteLink }
         let id = Data((0..<16).map { _ in UInt8.random(in: .min ... .max) }).hex
         // Every device gets the same ID, so they apply it once even though it
         // arrives from more than one direction.
-        let clip = content.message(id: id)
+        let clip = content.message(id: id, from: Origin(device: device, name: clippedDeviceName(name)))
         let reached = try await reach { peer in
             try await peer.send(clip)
             if peer.binary {
@@ -159,13 +186,16 @@ public struct SyncClient: Sendable {
         let reached = try await reach(stopWhen: { $0 != nil }, isEmpty: { $0 == nil }) { peer -> Received? in
             try await peer.send(.latest)
             switch try await peer.receive(wait: wait, legacySilence: true) {
-            case let .clip(id, text): return Received(id: id, content: .text(text), from: peer.peerName)
-            case let .image(id, png): return Received(id: id, content: .image(png), from: peer.peerName)
+            case let .clip(id, text, origin) where isValidClipID(id) && text.utf8.count <= maxText && !isInviteLink(text):
+                return Received(id: id, content: .text(text), origin: origin, peer: peer)
+            case let .image(id, png, origin) where isValidClipID(id) && png.count <= maxImage:
+                return Received(id: id, content: .image(png), origin: origin, peer: peer)
             case .empty: return nil
             default: throw SyncError.transferFailed
             }
         }
-        // Devices in a group hold the same latest clip, so the first answer will do.
+        // Devices in a group hold the same latest clip, so the first answer
+        // will do. Since 0.4.2 it says who copied it.
         let seen = Seen(reached)
         return (reached.lazy.compactMap(\.value).first, reached.compactMap(\.address), seen)
     }
@@ -180,7 +210,11 @@ public struct SyncClient: Sendable {
 
     struct Attempt<T: Sendable>: Sendable {
         var reached: [Reached<T>] = []
-        var failures: [Error] = []
+        /// From addresses remembered or carried in an invite. One of these may
+        /// now belong to someone else's computer, as on another Wi-Fi network.
+        var rememberedFailures: [Error] = []
+        /// From computers Bonjour found advertising this group's tag.
+        var discoveredFailures: [Error] = []
         var foundAny = false
     }
 
@@ -193,7 +227,7 @@ public struct SyncClient: Sendable {
     ) async throws -> [Reached<T>] {
         let combined = await direct(stopWhen: stopWhen, body)
         if combined.reached.allSatisfy({ isEmpty($0.value) }),
-           let failure = combined.failures.compactMap({ $0 as? SyncError }).first {
+           let failure = (combined.discoveredFailures + combined.rememberedFailures).compactMap({ $0 as? SyncError }).first {
             throw failure
         }
         if !combined.reached.isEmpty {
@@ -202,9 +236,9 @@ public struct SyncClient: Sendable {
             var devices = Set<String>()
             return combined.reached.filter { devices.insert($0.device).inserted }
         }
-        if combined.failures.contains(where: { ($0 as? ProtocolError) == .authenticationFailed }) {
-            throw SyncError.wrongCode
-        }
+        let rejected = { (failures: [Error]) in failures.contains { ($0 as? ProtocolError) == .authenticationFailed } }
+        if rejected(combined.discoveredFailures) { throw SyncError.wrongCode }
+        if rejected(combined.rememberedFailures) { throw SyncError.rejectedAtSavedAddress }
         throw combined.foundAny ? SyncError.unreachable : SyncError.noDevices
     }
 
@@ -221,7 +255,7 @@ public struct SyncClient: Sendable {
         if !remembered.isEmpty {
             // Short timeout, because a stale address shouldn't delay the search.
             let targets = remembered.compactMap(\.endpoint)
-            (attempt.reached, attempt.failures, rejected) = await each(targets, timeout: .milliseconds(1500), stopWhen: stopWhen, body)
+            (attempt.reached, attempt.rememberedFailures, rejected) = await each(targets, timeout: .milliseconds(1500), stopWhen: stopWhen, body)
             attempt.foundAny = !attempt.reached.isEmpty
             // Fetching needs only one answer. Returning cancels the search.
             if Task.isCancelled || attempt.reached.contains(where: { stopWhen($0.value) }) { return attempt }
@@ -236,7 +270,7 @@ public struct SyncClient: Sendable {
         }
         let (reached, failed, _) = await each(fresh, timeout: .seconds(4), stopWhen: stopWhen, body)
         attempt.reached += reached
-        attempt.failures += failed
+        attempt.discoveredFailures += failed
         attempt.foundAny = attempt.foundAny || !found.isEmpty
         return attempt
     }
@@ -293,6 +327,11 @@ public enum SyncError: Error, Equatable {
     case noDevices
     case unreachable
     case wrongCode
+    /// Only a remembered address refused the group. It may be another
+    /// computer now, or this computer may have started a new group.
+    case rejectedAtSavedAddress
     case tooLarge
     case transferFailed
+    /// Invite links hold the group key, so they aren't sent.
+    case inviteLink
 }

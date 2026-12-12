@@ -4,7 +4,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root/desktop" && cargo build --quiet
-agent="$root/desktop/target/debug/copyblip"
+agent="$root/desktop/target/debug/carryover"
 dir=$(mktemp -d)
 trap 'kill $a $b 2>/dev/null; rm -rf "$dir"' EXIT
 

@@ -42,8 +42,12 @@ private final class Found: @unchecked Sendable {
     private let lock = NSLock()
     private var endpoints: [NWEndpoint] = []
 
+    /// Stops at `maxKnownDevices`, so services faked by another device on the
+    /// network can't make the app open unbounded connections.
     func insert(_ endpoint: NWEndpoint) {
-        lock.withLock { if !endpoints.contains(endpoint) { endpoints.append(endpoint) } }
+        lock.withLock {
+            if endpoints.count < maxKnownDevices, !endpoints.contains(endpoint) { endpoints.append(endpoint) }
+        }
     }
 
     var isEmpty: Bool { lock.withLock { endpoints.isEmpty } }

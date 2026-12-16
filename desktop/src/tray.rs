@@ -114,6 +114,8 @@ pub fn run(app: Arc<App>, dir: &std::path::Path, open_window: bool) -> ! {
     // can't draw without WebView2, so Pause and Quit still work.
     #[cfg(windows)]
     let mut native_menu = false;
+    #[cfg(target_os = "linux")]
+    let mut web_context = wry::WebContext::default();
 
     event_loop.run(move |event, target, flow| {
         if let Some(code) = exiting {
@@ -226,7 +228,7 @@ pub fn run(app: Arc<App>, dir: &std::path::Path, open_window: bool) -> ! {
                 let just_hid =
                     panel_hidden_at.is_some_and(|at| at.elapsed() < Duration::from_millis(400));
                 if panel.is_none() {
-                    match crate::panel::Panel::new(target, proxy.clone()) {
+                    match crate::panel::Panel::new(target, proxy.clone(), &mut web_context) {
                         Ok(made) => panel = Some(made),
                         Err(error) => {
                             eprintln!("couldn't open the panel: {error:#}");
@@ -362,7 +364,11 @@ pub fn run(app: Arc<App>, dir: &std::path::Path, open_window: bool) -> ! {
                 panel.hide();
             }
             if window.is_none() {
-                match Window::open(target, proxy.clone(), Some(tab)) {
+                #[cfg(target_os = "linux")]
+                let opened = Window::open(target, proxy.clone(), Some(tab), &mut web_context);
+                #[cfg(not(target_os = "linux"))]
+                let opened = Window::open(target, proxy.clone(), Some(tab));
+                match opened {
                     Ok(opened) => {
                         window = Some(opened);
                         // WebView2 works now, so the icon can open the panel again.

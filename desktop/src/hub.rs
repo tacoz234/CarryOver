@@ -761,13 +761,15 @@ impl Hub {
         };
         drop(state);
         let kind = content.kind();
+        let summary = content.describe();
         self.history
             .lock()
             .unwrap()
             .add(Direction::Sent, None, &id, &content);
         let message = Arc::new(to_message(id, content, Some(origin)));
         let mut state = self.state.lock().unwrap();
-        let description = if state.peers.is_empty() {
+        let peers = state.peers.len();
+        let description = if peers == 0 {
             format!("Copied {kind} locally")
         } else if state.broadcast(&message, None) {
             format!("Queued {kind}")
@@ -779,6 +781,14 @@ impl Hub {
             description,
             at: Instant::now(),
         });
+        drop(state);
+        if peers > 0 {
+            // Best effort, outside the lock: stderr must never stall or panic syncing.
+            let _ = writeln!(
+                std::io::stderr(),
+                "sending {summary} to {peers} connection(s)"
+            );
+        }
     }
 
     fn remote_clip(
@@ -825,12 +835,14 @@ impl Hub {
         let mut token = self.clipboard.change_token();
         let same = version == Some((token, digest));
         let kind = content.kind();
+        let summary = content.describe();
         if !same {
             if let Err(error) = self.apply(&content) {
                 self.problem(format!("Clipboard write failed: {error}"));
                 return false;
             }
             token = self.clipboard.change_token();
+            let _ = writeln!(std::io::stderr(), "received {summary} from {from}");
             self.history.lock().unwrap().add(
                 Direction::Received,
                 Some(from.clone()),
@@ -1692,5 +1704,120 @@ mod tests {
                 .forgotten
                 .contains_key(&format!("d-{}", MAX_FORGOTTEN + 19))
         );
+    }
+
+    struct DelayedClipboard {
+        state: Mutex<(u64, Option<Content>)>,
+    }
+
+    impl DelayedClipboard {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new((0, None)),
+            }
+        }
+
+        fn settle_ownership(&self, content: Content) -> u64 {
+            let mut state = self.state.lock().unwrap();
+            state.0 += 1;
+            state.1 = Some(content);
+            state.0
+        }
+    }
+
+    impl Clipboard for DelayedClipboard {
+        fn delayed_ownership(&self) -> bool {
+            true
+        }
+
+        fn change_token(&self) -> u64 {
+            self.state.lock().unwrap().0
+        }
+
+        fn read(&self) -> Result<Option<Content>> {
+            Ok(self.state.lock().unwrap().1.clone())
+        }
+
+        fn write(&self, _content: &Content) -> Result<()> {
+            // Simulates xclip/wl-copy returning before claiming selection ownership:
+            // change_token() has not advanced yet.
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn delayed_ownership_suppresses_echo_after_remote_apply() {
+        let clipboard = Arc::new(DelayedClipboard::new());
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard.clone());
+        let (sender, peer) = mpsc::sync_channel(64);
+        hub.state.lock().unwrap().peers.insert(
+            1,
+            Peer {
+                device: "b".into(),
+                name: "B".into(),
+                sender,
+                pending: Arc::default(),
+                binary: true,
+                reported: Vec::new(),
+            },
+        );
+
+        let text = Content::Text("from peer".into());
+        assert!(hub.remote_clip(1, "ab".into(), text.clone(), None));
+        assert!(peer.try_recv().is_err());
+
+        // Selection ownership finishes settling after remote_clip returned, advancing the token.
+        let token = clipboard.settle_ownership(text.clone());
+        hub.local_change(token, text);
+        assert!(peer.try_recv().is_err());
+
+        // A genuinely different local copy still syncs.
+        let next_text = Content::Text("new local".into());
+        let next_token = clipboard.settle_ownership(next_text.clone());
+        hub.local_change(next_token, next_text);
+        assert!(matches!(
+            peer.try_recv().map(|queued| (*queued.message).clone()),
+            Ok(Message::Clip { text, .. }) if text == "new local"
+        ));
+    }
+
+    #[test]
+    fn remote_clip_does_not_echo_back_to_sender() {
+        let clipboard = Arc::new(MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard);
+        let (sender1, peer1) = mpsc::sync_channel(64);
+        let (sender2, peer2) = mpsc::sync_channel(64);
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.peers.insert(
+                1,
+                Peer {
+                    device: "b".into(),
+                    name: "B".into(),
+                    sender: sender1,
+                    pending: Arc::default(),
+                    binary: true,
+                    reported: Vec::new(),
+                },
+            );
+            state.peers.insert(
+                2,
+                Peer {
+                    device: "c".into(),
+                    name: "C".into(),
+                    sender: sender2,
+                    pending: Arc::default(),
+                    binary: true,
+                    reported: Vec::new(),
+                },
+            );
+        }
+
+        assert!(hub.remote_clip(1, "cd".into(), Content::Text("relay".into()), None));
+        assert!(peer1.try_recv().is_err());
+        assert!(matches!(
+            peer2.try_recv().map(|queued| (*queued.message).clone()),
+            Ok(Message::Clip { id, text, .. }) if id == "cd" && text == "relay"
+        ));
     }
 }

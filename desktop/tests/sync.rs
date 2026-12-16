@@ -544,3 +544,137 @@ fn joined_invite_connects_without_discovery() {
         server.peer_count() == 1 && joined.peer_count() == 1
     });
 }
+
+#[test]
+fn interrupted_blob_recovers_without_applying_partial_image_or_acking() {
+    let receiver_node = node("receiver", KEY);
+    receiver_node.clipboard.copy("existing-before-drop");
+    let history_len = || {
+        receiver_node
+            .hub
+            .history
+            .lock()
+            .unwrap()
+            .to_json()
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    // Let the watcher record the local copy first, so the baseline is stable.
+    wait_for("local copy recorded", || history_len() == 1);
+    let mut stream = TcpStream::connect(receiver_node.address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (mut sender, mut receiver) = handshake(&mut stream, &KEY, Role::Initiator).unwrap();
+    sender
+        .send(
+            &mut stream,
+            &Message::Hello {
+                device: "sender".into(),
+                name: "sender".into(),
+                devices: vec![],
+                binary: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        receiver.recv(&mut stream).unwrap(),
+        Message::Hello { binary: true, .. }
+    ));
+    wait_for("peer registered", || receiver_node.hub.peer_count() == 1);
+
+    // Stream only the first half of a 1 MiB binary image blob, then drop the socket mid-stream.
+    let mut encoded = Vec::new();
+    sender
+        .send_clip(
+            &mut encoded,
+            &Message::Image {
+                from: None,
+                id: "deadbeef01".into(),
+                png: vec![0xAB; 1024 * 1024],
+            },
+            true,
+        )
+        .unwrap();
+    use std::io::Write;
+    stream.write_all(&encoded[..encoded.len() / 2]).unwrap();
+    stream.flush().unwrap();
+    // Half-close so the receiver hits EOF mid-blob, then read until it hangs up:
+    // the interrupted image must never be acknowledged.
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    loop {
+        match receiver.recv(&mut stream) {
+            Ok(Message::Ack { id }) => {
+                assert_ne!(id, "deadbeef01", "interrupted image was acknowledged")
+            }
+            Ok(_) => continue,
+            Err(error) => {
+                let hung_up = error
+                    .chain()
+                    .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .any(|io| {
+                        matches!(
+                            io.kind(),
+                            std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::BrokenPipe
+                        )
+                    });
+                assert!(hung_up, "receiver didn't hang up: {error:#}");
+                break;
+            }
+        }
+    }
+    drop(stream);
+
+    // Give the receiver's read_loop a moment to hit EOF and clean up the broken connection.
+    wait_for("disconnected peer cleanup", || {
+        receiver_node.hub.peer_count() == 0
+    });
+    assert_eq!(
+        receiver_node.clipboard.current().as_deref(),
+        Some("existing-before-drop")
+    );
+    assert_eq!(history_len(), 1, "interrupted image must not enter history");
+
+    // Confirm receiver still accepts subsequent valid transfers on a fresh connection.
+    let mut stream2 = TcpStream::connect(receiver_node.address).unwrap();
+    stream2
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (mut sender2, mut receiver2) = handshake(&mut stream2, &KEY, Role::Initiator).unwrap();
+    sender2
+        .send(
+            &mut stream2,
+            &Message::Hello {
+                device: "sender2".into(),
+                name: "sender2".into(),
+                devices: vec![],
+                binary: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        receiver2.recv(&mut stream2).unwrap(),
+        Message::Hello { .. }
+    ));
+    sender2
+        .send(
+            &mut stream2,
+            &Message::Clip {
+                from: None,
+                id: "deadbeef02".into(),
+                text: "recovered-after-interrupt".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        next(&mut receiver2, &mut stream2).unwrap(),
+        Message::Ack {
+            id: "deadbeef02".into()
+        }
+    );
+    wait_for_clip(&receiver_node, "recovered-after-interrupt");
+}

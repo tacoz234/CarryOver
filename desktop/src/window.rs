@@ -27,18 +27,48 @@ pub enum UserEvent {
 }
 
 pub struct Window {
+    // Drop the web view before its parent window so wry doesn't tear down
+    // an already-destroyed native window on close.
+    webview: OwnedWebView,
     window: TaoWindow,
-    webview: WebView,
     shown: Option<Value>,
     /// The page to show once loaded.
     tab: Option<&'static str>,
 }
 
+#[cfg(target_os = "linux")]
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: the web view isn't used after this.
+        unsafe { release_webview(&mut self.webview) }
+    }
+}
+
 impl Window {
+    #[cfg(target_os = "linux")]
     pub fn open(
         target: &EventLoopWindowTarget<UserEvent>,
         proxy: EventLoopProxy<UserEvent>,
         tab: Option<&'static str>,
+        web_context: &mut wry::WebContext,
+    ) -> Result<Self> {
+        Self::open_with(target, proxy, tab, Some(web_context))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn open(
+        target: &EventLoopWindowTarget<UserEvent>,
+        proxy: EventLoopProxy<UserEvent>,
+        tab: Option<&'static str>,
+    ) -> Result<Self> {
+        Self::open_with(target, proxy, tab, None)
+    }
+
+    fn open_with(
+        target: &EventLoopWindowTarget<UserEvent>,
+        proxy: EventLoopProxy<UserEvent>,
+        tab: Option<&'static str>,
+        web_context: Option<&mut wry::WebContext>,
     ) -> Result<Self> {
         let window = WindowBuilder::new()
             .with_title("Carryover")
@@ -48,7 +78,7 @@ impl Window {
             // Shown once the web view is in, so a failure leaves no blank window.
             .with_visible(false)
             .build(target)?;
-        let builder = app_webview(PAGE, move |body| {
+        let builder = app_webview_with_context(PAGE, web_context, move |body| {
             let _ = proxy.send_event(UserEvent::Request(body));
         })
         .with_devtools(cfg!(debug_assertions));
@@ -56,7 +86,7 @@ impl Window {
         show_focused(&window);
         Ok(Self {
             window,
-            webview,
+            webview: own_webview(webview),
             shown: None,
             tab,
         })
@@ -169,7 +199,19 @@ pub(crate) fn app_webview<'a>(
     html: &str,
     on_message: impl Fn(String) + 'static,
 ) -> WebViewBuilder<'a> {
-    WebViewBuilder::new()
+    app_webview_with_context(html, None, on_message)
+}
+
+pub(crate) fn app_webview_with_context<'a>(
+    html: &str,
+    web_context: Option<&'a mut wry::WebContext>,
+    on_message: impl Fn(String) + 'static,
+) -> WebViewBuilder<'a> {
+    let builder = match web_context {
+        Some(ctx) => WebViewBuilder::new_with_web_context(ctx),
+        None => WebViewBuilder::new(),
+    };
+    builder
         .with_html(html)
         .with_navigation_handler(|url| {
             let allowed = is_app_page_navigation(&url);
@@ -283,6 +325,44 @@ pub(crate) fn build_webview<'a>(
     }
     #[cfg(not(target_os = "linux"))]
     builder.build(window)
+}
+
+/// On Linux a web view is released by hand (see `release_webview`).
+#[cfg(target_os = "linux")]
+pub(crate) type OwnedWebView = std::mem::ManuallyDrop<WebView>;
+#[cfg(not(target_os = "linux"))]
+pub(crate) type OwnedWebView = WebView;
+
+pub(crate) fn own_webview(webview: WebView) -> OwnedWebView {
+    #[cfg(target_os = "linux")]
+    return std::mem::ManuallyDrop::new(webview);
+    #[cfg(not(target_os = "linux"))]
+    webview
+}
+
+/// Destroys a Linux web view so its WebKitWebProcess exits. wry's IPC
+/// handler is connected to the view's UserContentManager and captures the
+/// view, a reference cycle that otherwise keeps both alive after the widget
+/// is destroyed. The view is destroyed first, while its content manager is
+/// still intact, then the manager is disposed, which drops that handler and
+/// lets the view finalize. The shared network process stays for reuse.
+///
+/// # Safety
+/// `webview` must not be used afterwards.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn release_webview(webview: &mut OwnedWebView) {
+    use gtk::glib::prelude::*;
+    use wry::WebViewExtUnix;
+    let manager = webview
+        .webview()
+        .property::<Option<gtk::glib::Object>>("user-content-manager");
+    // SAFETY: the caller never uses the web view again.
+    unsafe { std::mem::ManuallyDrop::drop(webview) };
+    if let Some(manager) = manager {
+        // SAFETY: the view that used this manager is destroyed; our reference
+        // keeps the object valid until it is finalized after disposal.
+        unsafe { manager.run_dispose() };
+    }
 }
 
 /// Shows a window and gives it keyboard focus. On Linux, Tao queues the

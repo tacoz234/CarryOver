@@ -1,12 +1,14 @@
 # iPhone and iPad distribution
 
-The app is version **0.4.2 (5)**, bundle ID `com.coledeterman.CopyBlip`, team `A6GZ8F6PF5`. It's **free**, with **manual release after approval**.
+The app is version **0.4.3 (7)**, bundle ID `com.coledeterman.CopyBlip`, team `A6GZ8F6PF5`. It's **free**, with **manual release after approval**.
 
 ## Status
 
 Version 0.4.0 (build 4) was approved and released in December 2026: https://apps.apple.com/app/id6833283899. App record: https://appstoreconnect.apple.com/apps/6833283899/distribution/ios/version/inflight
 
 Version 0.4.2 (build 5) adds the five new screenshots per device, credits a received clip to the device that copied it (issue #2), and lets invites reach computers over Tailscale (`100.64.0.0/10`). It ships with desktop 0.4.2, which adds who copied each clip to the protocol. Older apps and computers ignore it, so every mix of 0.4.0 to 0.4.2 still syncs.
+
+Version 0.4.3 (build 7) sends images as encrypted binary data, raising the image limit from 16 MB to 100 MB with computers on 0.4.3, and computers now confirm or reject each clip they receive. It ships with desktop 0.4.3; older apps and computers fall back to the 16 MB Base64 format. Build 6 was used on the unmerged `fix-stuck-iphone-sync` branch, so this release skips to 7.
 
 To ship a version:
 

@@ -132,6 +132,23 @@ pub fn set_enabled_for(program: &Path, enabled: bool) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn refresh_if_enabled_in(program: &Path, dir: &Path) -> Result<()> {
+    let Ok(path) = desktop_file() else {
+        return Ok(());
+    };
+    let Ok(existing) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    // Only upgrade an entry already pointing at this executable so we never
+    // overwrite a custom user path or a test binary's autostart file.
+    let expected_exec = format!("Exec={} ", crate::linux_install::exec_argument(program)?);
+    if existing.contains(&expected_exec) && !existing.contains(" --log ") {
+        set_enabled_for_in(program, true, dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 pub fn set_enabled_for_in(program: &Path, enabled: bool, dir: &Path) -> Result<()> {
     let path = desktop_file()?;
     if !enabled {
@@ -147,7 +164,7 @@ pub fn set_enabled_for_in(program: &Path, enabled: bool, dir: &Path) -> Result<(
     std::fs::write(
         path,
         format!(
-            "[Desktop Entry]\nType=Application\nName=Carryover\nExec={program} run --tray --config-dir {dir}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+            "[Desktop Entry]\nType=Application\nName=Carryover\nExec={program} run --tray --log --config-dir {dir}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
         ),
     )?;
     Ok(())

@@ -152,8 +152,16 @@ impl Panel {
             let scale = monitor.scale_factor();
             let p = monitor.position();
             let s = monitor.size();
+            // Wayland StatusNotifier hosts often pass (0, 0) when the icon is
+            // activated from an expanded tray popup; anchor near the tray edge
+            // instead of the top-left corner.
+            let point = if anchor.position.x == 0.0 && anchor.position.y == 0.0 {
+                (p.x as f64 + s.width as f64, p.y as f64 + s.height as f64)
+            } else {
+                (anchor.position.x, anchor.position.y)
+            };
             let (x, y) = position(
-                (anchor.position.x, anchor.position.y),
+                point,
                 (p.x as f64, p.y as f64, s.width as f64, s.height as f64),
                 (WIDTH * scale, self.height * scale),
                 12.0 * scale,

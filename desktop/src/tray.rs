@@ -128,6 +128,16 @@ pub fn run(app: Arc<App>, dir: &std::path::Path, open_window: bool) -> ! {
         match event {
             // macOS needs the loop running before the icon is created.
             Event::NewEvents(StartCause::Init) => {
+                #[cfg(target_os = "linux")]
+                {
+                    // tao's Linux backend blocks in gtk::main_iteration_do(true)
+                    // without scheduling a GLib timer for ControlFlow::WaitUntil,
+                    // so periodic UI/tray/panel refreshes would otherwise stall
+                    // until an X11/GTK event arrives.
+                    gtk::glib::timeout_add_local(Duration::from_millis(100), || {
+                        gtk::glib::ControlFlow::Continue
+                    });
+                }
                 #[cfg(target_os = "macos")]
                 edit_menu();
                 #[cfg(not(target_os = "linux"))]
@@ -173,6 +183,10 @@ pub fn run(app: Arc<App>, dir: &std::path::Path, open_window: bool) -> ! {
                             }
                         }
                     },
+                    Ok(Request::Quit) => {
+                        eprintln!("quit from the window");
+                        exit = Some(0);
+                    }
                     Ok(request) => {
                         let saved = match &request {
                             Request::CopyClip { .. } => {
@@ -250,6 +264,15 @@ pub fn run(app: Arc<App>, dir: &std::path::Path, open_window: bool) -> ! {
                         );
                     }
                 }
+            }
+            #[cfg(target_os = "linux")]
+            Event::UserEvent(UserEvent::TrayTogglePause) => {
+                app.hub.set_paused(!app.hub.is_paused());
+            }
+            #[cfg(target_os = "linux")]
+            Event::UserEvent(UserEvent::TrayQuit) => {
+                eprintln!("quit from the tray menu");
+                exit = Some(0);
             }
             #[cfg(target_os = "linux")]
             Event::WindowEvent {
@@ -440,8 +463,8 @@ pub fn run(app: Arc<App>, dir: &std::path::Path, open_window: bool) -> ! {
             let status = app.hub.status();
             #[cfg(target_os = "linux")]
             {
-                // Linux uses StatusNotifier activation and the HTML popup;
-                // there is no native menu to populate when peers connect.
+                // Keep the DBusMenu pause toggle and tooltip synced with hub state.
+                tray.set_paused(status.paused);
                 let text = tooltip(&status);
                 if shown.first() != Some(&text) {
                     let _ = tray.set_tooltip(Some(text.clone()));

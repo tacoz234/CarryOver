@@ -9,11 +9,11 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,11 +28,20 @@ const MAX_PENDING_HANDSHAKES: usize = 32;
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REMEMBERED_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECTED_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
+const REMEMBERED_SYNC_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_RETRY: Duration = Duration::from_secs(10);
+const REMEMBERED_MAX_RETRY: Duration = Duration::from_secs(60);
+const MAX_REMEMBERED_AGE_SECS: u64 = 30 * 24 * 3600;
 const SEEN_LIMIT: usize = 512;
 /// Matches the iPhone app's limit on device names.
 const MAX_ORIGIN_NAME: usize = 256;
 const MAX_FORGOTTEN: usize = 128;
+const MAX_PEER_ADDRESSES: usize = 8;
+const MAX_PRESENCE_ADDRESSES: usize = 4;
+const MAX_PRESENCE_DEVICES: usize = 64;
+const MAX_REMEMBERED_DIALERS: usize = 32;
 
 type Hash = [u8; 32];
 
@@ -91,6 +100,102 @@ fn is_invite_link(text: &str) -> bool {
             text.get(..scheme.len())
                 .is_some_and(|start| start.eq_ignore_ascii_case(scheme.as_bytes()))
         })
+}
+
+fn is_phone_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("iphone") || lower.contains("ipad") || lower.contains("ipod")
+}
+
+fn is_shared_range_v4(ip: Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    first == 100 && second & 0xc0 == 64
+}
+
+/// Only LAN or mesh-VPN (Tailscale `100.64.0.0/10`) endpoints are remembered
+/// or shared across peers. Public and loopback addresses are rejected.
+fn rememberable_endpoint(addr: SocketAddr) -> Option<String> {
+    if addr.port() == 0 {
+        return None;
+    }
+    let allowed = match addr.ip() {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || is_shared_range_v4(ip),
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    };
+    allowed.then(|| addr.to_string())
+}
+
+fn parse_rememberable_endpoint(text: &str) -> Option<String> {
+    text.parse::<SocketAddr>()
+        .ok()
+        .and_then(rememberable_endpoint)
+}
+
+fn clipped_device_name(name: &str) -> String {
+    if name.len() <= MAX_ORIGIN_NAME {
+        return name.to_owned();
+    }
+    let mut end = 0;
+    for (idx, ch) in name.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > MAX_ORIGIN_NAME {
+            break;
+        }
+        end = next;
+    }
+    name[..end].to_owned()
+}
+
+fn endpoint_priority(addr: &SocketAddr) -> u8 {
+    match addr {
+        SocketAddr::V4(v4) if v4.ip().is_private() => 0,
+        SocketAddr::V4(v4) if is_shared_range_v4(*v4.ip()) => 1,
+        SocketAddr::V4(_) => 2,
+        SocketAddr::V6(_) => 3,
+    }
+}
+
+/// Derives a `<host>.local:<port>` fallback for a known desktop device name so
+/// we can reconnect via the OS mDNS resolver even if its in-process mDNS
+/// advertisement went silent. Every resolved IP is still strictly filtered by
+/// `rememberable_endpoint`.
+fn local_hostname_candidate(name: &str, port: u16) -> Option<String> {
+    if is_phone_name(name) || port == 0 {
+        return None;
+    }
+    let trimmed = name.trim();
+    let label = trimmed
+        .strip_suffix(".local")
+        .or_else(|| trimmed.strip_suffix(".LOCAL"))
+        .unwrap_or(trimmed);
+    if label.is_empty()
+        || label.len() > 63
+        || label.starts_with('-')
+        || label.ends_with('-')
+        || !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    Some(format!("{label}.local:{port}"))
+}
+
+fn push_address(addresses: &mut Vec<String>, address: String, prefer_front: bool) -> bool {
+    if prefer_front {
+        if addresses.first().is_some_and(|first| first == &address) {
+            return false;
+        }
+        addresses.retain(|known| known != &address);
+        addresses.insert(0, address);
+        addresses.truncate(MAX_PEER_ADDRESSES);
+        return true;
+    }
+    if addresses.contains(&address) || addresses.len() >= MAX_PEER_ADDRESSES {
+        return false;
+    }
+    addresses.push(address);
+    true
 }
 
 #[derive(Default)]
@@ -225,6 +330,9 @@ struct Known {
     /// outgoing presence stay capped to `now`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reported_last_seen: Option<u64>,
+    /// Local or VPN `ip:port` endpoints where this device was reached.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    addresses: Vec<String>,
 }
 
 #[derive(Default)]
@@ -258,19 +366,45 @@ fn trim_forgotten(forgotten: &mut BTreeMap<String, u64>) {
 
 impl Devices {
     fn saw(&mut self, device: &str, name: &str) {
+        self.saw_with_address(device, name, None, false);
+    }
+
+    fn saw_with_address(
+        &mut self,
+        device: &str,
+        name: &str,
+        address: Option<String>,
+        prefer_front: bool,
+    ) -> bool {
+        if !crate::config::is_valid_device_id(device) {
+            return false;
+        }
+        let name = clipped_device_name(name);
         let cleared = self.forgotten.remove(device).is_some();
+        let mut addresses = self
+            .known
+            .get(device)
+            .map(|existing| existing.addresses.clone())
+            .unwrap_or_default();
+        addresses.retain(|entry| parse_rememberable_endpoint(entry).is_some());
+        let addr_changed = address
+            .and_then(|addr| parse_rememberable_endpoint(&addr))
+            .is_some_and(|addr| push_address(&mut addresses, addr, prefer_front));
+        let is_new = !self.known.contains_key(device);
         self.known.insert(
             device.to_owned(),
             Known {
-                name: name.to_owned(),
+                name,
                 last_seen: unix_now(),
                 reported_last_seen: None,
+                addresses,
             },
         );
         self.save();
         if cleared {
             self.save_forgotten();
         }
+        is_new || addr_changed || cleared
     }
 
     fn forget(&mut self, device: &str) {
@@ -291,11 +425,19 @@ impl Devices {
     /// Learns about devices from a peer's report. Doesn't overwrite what
     /// this device saw itself with older news, caps stored timestamps to `now`,
     /// and ignores stale offline reports for devices the user forgot.
-    fn merge(&mut self, reports: &[Presence], own: &str) {
+    /// Returns true if a device or dialable address was added.
+    fn merge(&mut self, reports: &[Presence], own: &str) -> bool {
         let now = unix_now();
         let mut changed = false;
         let mut forgotten_changed = false;
-        for report in reports.iter().filter(|report| report.device != own) {
+        let mut targets_changed = false;
+        for report in reports
+            .iter()
+            .filter(|report| {
+                report.device != own && crate::config::is_valid_device_id(&report.device)
+            })
+            .take(MAX_PRESENCE_DEVICES)
+        {
             if let Some(&forgotten_at) = self.forgotten.get(&report.device) {
                 if !report.connected && report.last_seen <= forgotten_at {
                     continue;
@@ -303,6 +445,7 @@ impl Devices {
                 self.forgotten.remove(&report.device);
                 forgotten_changed = true;
             }
+            let report_name = clipped_device_name(&report.name);
             let clamped = if report.connected {
                 now
             } else {
@@ -310,20 +453,36 @@ impl Devices {
             };
             let known = self.known.entry(report.device.clone()).or_insert_with(|| {
                 changed = true;
+                targets_changed = true;
                 Known {
-                    name: report.name.clone(),
+                    name: report_name.clone(),
                     last_seen: 0,
                     reported_last_seen: None,
+                    addresses: Vec::new(),
                 }
             });
             if clamped > known.last_seen {
                 known.last_seen = clamped;
-                known.name = report.name.clone();
+                if known.name != report_name {
+                    known.name = report_name;
+                    targets_changed = true;
+                }
                 changed = true;
             }
             if !report.connected && report.last_seen > known.reported_last_seen.unwrap_or(0) {
                 known.reported_last_seen = Some(report.last_seen);
                 changed = true;
+            }
+            for address in report
+                .addresses
+                .iter()
+                .filter_map(|entry| parse_rememberable_endpoint(entry))
+                .take(MAX_PRESENCE_ADDRESSES)
+            {
+                if push_address(&mut known.addresses, address, false) {
+                    changed = true;
+                    targets_changed = true;
+                }
             }
         }
         if changed {
@@ -332,6 +491,7 @@ impl Devices {
         if forgotten_changed {
             self.save_forgotten();
         }
+        targets_changed
     }
 
     fn save(&self) {
@@ -380,7 +540,9 @@ pub struct Hub {
     applying: Mutex<()>,
     state: Mutex<State>,
     paused: AtomicBool,
+    listen_port: AtomicU16,
     devices: Mutex<Devices>,
+    peers_wakeup: (Mutex<u64>, Condvar),
     pub history: Mutex<History>,
     pending: Arc<AtomicUsize>,
     max_pending: usize,
@@ -459,7 +621,9 @@ impl Hub {
             applying: Mutex::new(()),
             state: Mutex::new(State::default()),
             paused: AtomicBool::new(false),
+            listen_port: AtomicU16::new(0),
             devices: Mutex::new(Devices::default()),
+            peers_wakeup: (Mutex::new(0), Condvar::new()),
             history: Mutex::new(History::default()),
             pending: Arc::new(AtomicUsize::new(0)),
             max_pending: MAX_PENDING_HANDSHAKES,
@@ -480,12 +644,25 @@ impl Hub {
         self.paused.load(Ordering::Relaxed)
     }
 
+    fn notify_peers_changed(&self) {
+        let (lock, condvar) = &self.peers_wakeup;
+        let mut generation = lock.lock().unwrap();
+        *generation = generation.wrapping_add(1);
+        condvar.notify_all();
+    }
+
     /// Loads and keeps saving the list of devices seen, at `path`.
     pub fn remember_devices(&self, path: PathBuf) {
-        let known = std::fs::read(&path)
+        let mut known: BTreeMap<String, Known> = std::fs::read(&path)
             .ok()
             .and_then(|json| serde_json::from_slice(&json).ok())
             .unwrap_or_default();
+        for device in known.values_mut() {
+            device
+                .addresses
+                .retain(|entry| parse_rememberable_endpoint(entry).is_some());
+            device.addresses.truncate(MAX_PEER_ADDRESSES);
+        }
         let mut forgotten: BTreeMap<String, u64> = std::fs::read(forgotten_path(&path))
             .ok()
             .and_then(|json| serde_json::from_slice(&json).ok())
@@ -496,6 +673,7 @@ impl Hub {
             forgotten,
             path: Some(path),
         };
+        self.notify_peers_changed();
     }
 
     /// Stops syncing and drops the devices and history it knew, without
@@ -506,6 +684,7 @@ impl Hub {
         self.state.lock().unwrap().last_clip = None;
         *self.devices.lock().unwrap() = Devices::default();
         *self.history.lock().unwrap() = History::default();
+        self.notify_peers_changed();
     }
 
     /// Loads and keeps saving the clip history in `dir`.
@@ -567,6 +746,7 @@ impl Hub {
     /// and reappears if it connects again.
     pub fn forget(&self, device: &str) {
         self.devices.lock().unwrap().forget(device);
+        self.notify_peers_changed();
         self.announce(None);
     }
 
@@ -577,18 +757,29 @@ impl Hub {
             .values()
             .map(|peer| peer.device.as_str())
             .collect();
-        self.devices
+        let mut entries: Vec<Presence> = self
+            .devices
             .lock()
             .unwrap()
             .known
             .iter()
+            .filter(|(id, _)| crate::config::is_valid_device_id(id))
             .map(|(id, known)| Presence {
                 device: id.clone(),
-                name: known.name.clone(),
+                name: clipped_device_name(&known.name),
                 connected: live.contains(id.as_str()),
                 last_seen: known.last_seen,
+                addresses: known
+                    .addresses
+                    .iter()
+                    .filter_map(|entry| parse_rememberable_endpoint(entry))
+                    .take(MAX_PRESENCE_ADDRESSES)
+                    .collect(),
             })
-            .collect()
+            .collect();
+        entries.sort_by_key(|entry| std::cmp::Reverse((entry.connected, entry.last_seen)));
+        entries.truncate(MAX_PRESENCE_DEVICES);
+        entries
     }
 
     /// Tells peers what changed, after a connection starts or ends.
@@ -601,10 +792,16 @@ impl Hub {
     }
 
     fn reported(&self, connection: u64, devices: Vec<Presence>) {
-        let mut state = self.state.lock().unwrap();
-        self.devices.lock().unwrap().merge(&devices, &self.device);
-        if let Some(peer) = state.peers.get_mut(&connection) {
-            peer.reported = devices;
+        let targets_changed = {
+            let mut state = self.state.lock().unwrap();
+            let changed = self.devices.lock().unwrap().merge(&devices, &self.device);
+            if let Some(peer) = state.peers.get_mut(&connection) {
+                peer.reported = devices;
+            }
+            changed
+        };
+        if targets_changed {
+            self.notify_peers_changed();
         }
     }
 
@@ -722,6 +919,7 @@ impl Hub {
     }
 
     fn problem(&self, description: String) {
+        let _ = writeln!(std::io::stderr(), "{description}");
         self.state.lock().unwrap().last_activity = Some(Activity {
             description,
             at: Instant::now(),
@@ -871,6 +1069,9 @@ impl Hub {
     }
 
     pub fn serve(self: &Arc<Self>, listener: TcpListener) {
+        if let Ok(address) = listener.local_addr() {
+            self.listen_port.store(address.port(), Ordering::Relaxed);
+        }
         let hub = self.clone();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -882,9 +1083,13 @@ impl Hub {
                 thread::spawn(move || {
                     let peer = stream.peer_addr();
                     let mut established = false;
-                    if let Err(error) =
-                        hub.run_connection(stream, Role::Responder, Some(slot), &mut established)
-                    {
+                    if let Err(error) = hub.run_connection(
+                        stream,
+                        Role::Responder,
+                        Some(slot),
+                        None,
+                        &mut established,
+                    ) {
                         eprintln!("connection from {peer:?} ended: {error:#}");
                     }
                 });
@@ -895,7 +1100,117 @@ impl Hub {
     /// Keeps a connection to `targets` up, retrying until the list is emptied.
     /// Targets are `host:port`, looked up on each attempt.
     pub fn dial(self: &Arc<Self>, targets: Arc<Mutex<Vec<String>>>) {
+        self.dial_with_options(None, targets, false);
+    }
+
+    /// Like `dial`, for a known peer device ID: pauses while already connected
+    /// to that device instead of opening redundant connections.
+    pub fn dial_device(self: &Arc<Self>, device: String, targets: Arc<Mutex<Vec<String>>>) {
+        self.dial_with_options(Some(device), targets, false);
+    }
+
+    /// Reconnects to known desktop devices from `devices.json` using saved
+    /// local/VPN addresses and `.local` hostname fallback, so peers find each
+    /// other even when mDNS service advertisements are missed or silent.
+    pub fn dial_remembered(self: &Arc<Self>) {
         let hub = self.clone();
+        thread::spawn(move || {
+            let mut active: HashMap<String, Arc<Mutex<Vec<String>>>> = HashMap::new();
+            // Count still-retiring workers (blocked in DNS, connect, or a live
+            // session) against the cap until their dialer thread exits.
+            let mut workers: Vec<Weak<Mutex<Vec<String>>>> = Vec::new();
+            let mut seen_generation = 0u64;
+            loop {
+                let desired = hub.remembered_targets();
+                active.retain(|device, shared| {
+                    if let Some(targets) = desired.get(device) {
+                        *shared.lock().unwrap() = targets.clone();
+                        true
+                    } else {
+                        shared.lock().unwrap().clear();
+                        false
+                    }
+                });
+                workers.retain(|worker| worker.strong_count() > 0);
+                for (device, targets) in desired {
+                    if active.contains_key(&device) || workers.len() >= MAX_REMEMBERED_DIALERS {
+                        continue;
+                    }
+                    let shared = Arc::new(Mutex::new(targets));
+                    workers.push(Arc::downgrade(&shared));
+                    active.insert(device.clone(), shared.clone());
+                    hub.dial_with_options(Some(device), shared, true);
+                }
+
+                let (lock, condvar) = &hub.peers_wakeup;
+                let guard = lock.lock().unwrap();
+                if *guard != seen_generation {
+                    seen_generation = *guard;
+                    continue;
+                }
+                let (guard, _) = condvar
+                    .wait_timeout(guard, REMEMBERED_SYNC_INTERVAL)
+                    .unwrap();
+                seen_generation = *guard;
+            }
+        });
+    }
+
+    fn remembered_targets(&self) -> HashMap<String, Vec<String>> {
+        let now = unix_now();
+        let devices = self.devices.lock().unwrap();
+        let mut entries: Vec<(&String, &Known)> = devices
+            .known
+            .iter()
+            .filter(|(id, known)| {
+                id.as_str() != self.device
+                    && !is_phone_name(&known.name)
+                    && (known.last_seen == 0
+                        || now.saturating_sub(known.last_seen) <= MAX_REMEMBERED_AGE_SECS)
+            })
+            .collect();
+        entries.sort_by_key(|(_, known)| std::cmp::Reverse(known.last_seen));
+        let mut desired = HashMap::new();
+        for (id, known) in entries.into_iter().take(MAX_REMEMBERED_DIALERS) {
+            let mut targets: Vec<String> = known
+                .addresses
+                .iter()
+                .filter_map(|entry| parse_rememberable_endpoint(entry))
+                .collect();
+            let preferred_port = targets
+                .first()
+                .and_then(|addr| addr.parse::<SocketAddr>().ok())
+                .map(|addr| addr.port())
+                .unwrap_or(crate::config::DEFAULT_PORT);
+            if let Some(hostname) = local_hostname_candidate(&known.name, preferred_port)
+                && !targets.contains(&hostname)
+            {
+                targets.push(hostname);
+            }
+            if !targets.is_empty() {
+                desired.insert(id.clone(), targets);
+            }
+        }
+        desired
+    }
+
+    fn dial_with_options(
+        self: &Arc<Self>,
+        device: Option<String>,
+        targets: Arc<Mutex<Vec<String>>>,
+        local_only: bool,
+    ) {
+        let hub = self.clone();
+        let timeout = if local_only {
+            REMEMBERED_CONNECT_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        };
+        let max_retry = if local_only {
+            REMEMBERED_MAX_RETRY
+        } else {
+            MAX_RETRY
+        };
         thread::spawn(move || {
             let mut delay = Duration::from_millis(250);
             loop {
@@ -903,31 +1218,106 @@ impl Hub {
                 if addresses.is_empty() {
                     return;
                 }
-                let resolved = addresses
-                    .iter()
-                    .filter_map(|target| target.to_socket_addrs().ok())
-                    .flatten();
-                for address in resolved {
-                    let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) else {
-                        continue;
-                    };
-                    let mut established = false;
-                    if let Err(error) =
-                        hub.run_connection(stream, Role::Initiator, None, &mut established)
-                    {
-                        eprintln!("connection to {address} ended: {error:#}");
-                    }
-                    // Starts over from the first address only after a real
-                    // connection. An address that answers but isn't another
-                    // device in this group, such as this computer itself or
-                    // one in another group, mustn't hide the ones after it.
-                    if established {
-                        delay = Duration::from_millis(250);
-                        break;
+                if device.as_deref().is_some_and(|id| hub.is_connected(id)) {
+                    delay = Duration::from_millis(250);
+                    thread::sleep(CONNECTED_RECHECK_INTERVAL);
+                    continue;
+                }
+
+                // Try numeric endpoints before resolving hostnames (e.g. `.local`),
+                // so a slow mDNS/DNS lookup never delays a working saved IP.
+                let mut numeric = Vec::new();
+                let mut hostnames = Vec::new();
+                for target in &addresses {
+                    match target.parse::<SocketAddr>() {
+                        Ok(addr) => {
+                            if !local_only || rememberable_endpoint(addr).is_some() {
+                                numeric.push(addr);
+                            }
+                        }
+                        Err(_) => hostnames.push(target.clone()),
                     }
                 }
+                if local_only {
+                    numeric.sort_by_key(endpoint_priority);
+                }
+                let mut attempted = Vec::new();
+                let mut connected_expected = false;
+                let try_endpoint = |address: SocketAddr, attempted: &mut Vec<SocketAddr>| -> Option<bool> {
+                    if attempted.contains(&address) {
+                        return Some(false);
+                    }
+                    attempted.push(address);
+                    if targets.lock().unwrap().is_empty() {
+                        return None;
+                    }
+                    if device.as_deref().is_some_and(|id| hub.is_connected(id)) {
+                        return Some(true);
+                    }
+                    let Ok(stream) = TcpStream::connect_timeout(&address, timeout) else {
+                        return Some(false);
+                    };
+                    let mut established = false;
+                    if let Err(error) = hub.run_connection(
+                        stream,
+                        Role::Initiator,
+                        None,
+                        device.as_deref(),
+                        &mut established,
+                    ) {
+                        eprintln!("connection to {address} ended: {error:#}");
+                    }
+                    Some(established)
+                };
+
+                for address in numeric {
+                    match try_endpoint(address, &mut attempted) {
+                        None => return,
+                        Some(true) => {
+                            connected_expected = true;
+                            break;
+                        }
+                        Some(false) => {}
+                    }
+                }
+
+                if !connected_expected {
+                    'hosts: for host in hostnames {
+                        if targets.lock().unwrap().is_empty() {
+                            return;
+                        }
+                        if device.as_deref().is_some_and(|id| hub.is_connected(id)) {
+                            connected_expected = true;
+                            break;
+                        }
+                        let mut resolved: Vec<SocketAddr> = host
+                            .to_socket_addrs()
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .filter(|addr| !local_only || rememberable_endpoint(*addr).is_some())
+                            .collect();
+                        if local_only {
+                            resolved.sort_by_key(endpoint_priority);
+                        }
+                        for address in resolved {
+                            match try_endpoint(address, &mut attempted) {
+                                None => return,
+                                Some(true) => {
+                                    connected_expected = true;
+                                    break 'hosts;
+                                }
+                                Some(false) => {}
+                            }
+                        }
+                    }
+                }
+
+                if connected_expected {
+                    delay = Duration::from_millis(250);
+                }
                 thread::sleep(delay);
-                delay = (delay * 2).min(MAX_RETRY);
+                delay = (delay * 2).min(max_retry);
             }
         });
     }
@@ -940,21 +1330,25 @@ impl Hub {
         mut stream: TcpStream,
         role: Role,
         slot: Option<PendingSlot>,
+        expected_device: Option<&str>,
         established: &mut bool,
     ) -> Result<()> {
         stream.set_nodelay(true)?;
+        let peer_addr = stream.peer_addr().ok();
         let mut timed = Deadline {
             stream: &mut stream,
             deadline: Instant::now() + HANDSHAKE_TIMEOUT,
         };
         let (mut sealer, mut opener) = handshake(&mut timed, &self.key, role)?;
         let devices = self.presence(&self.state.lock().unwrap());
+        let own_port = self.listen_port.load(Ordering::Relaxed);
         sealer.send(
             &mut timed,
             &Message::Hello {
                 binary: true,
                 device: self.device.clone(),
                 name: self.name.clone(),
+                port: (own_port > 0).then_some(own_port),
                 devices,
             },
         )?;
@@ -964,13 +1358,21 @@ impl Hub {
             binary,
             device,
             name,
+            port: peer_port,
             devices: reported,
         } = opener.recv_limited(&mut timed, MAX_HELLO_FRAME)?
         else {
             bail!("peer skipped its hello");
         };
         drop(slot);
-        if device == self.device {
+        if device == self.device || !crate::config::is_valid_device_id(&device) {
+            return Ok(());
+        }
+        let name = clipped_device_name(&name);
+        // A DHCP-reassigned address may now belong to a different device in
+        // the group. Reject it for this device-specific dialer so it continues
+        // to the remaining candidate addresses for `expected_device`.
+        if expected_device.is_some_and(|want| want != device) {
             return Ok(());
         }
         stream.set_write_timeout(Some(READ_TIMEOUT))?;
@@ -996,7 +1398,32 @@ impl Hub {
         };
         *established = true;
         eprintln!("connected to {name}");
-        self.devices.lock().unwrap().saw(&device, &name);
+        let (remembered_addr, prefer_front) = match role {
+            Role::Initiator => (peer_addr.and_then(rememberable_endpoint), true),
+            Role::Responder => match peer_port {
+                Some(port) if port > 0 => (
+                    peer_addr
+                        .map(|addr| SocketAddr::new(addr.ip(), port))
+                        .and_then(rememberable_endpoint),
+                    true,
+                ),
+                None if !is_phone_name(&name) => (
+                    peer_addr
+                        .map(|addr| SocketAddr::new(addr.ip(), crate::config::DEFAULT_PORT))
+                        .and_then(rememberable_endpoint),
+                    false,
+                ),
+                _ => (None, false),
+            },
+        };
+        if self.devices.lock().unwrap().saw_with_address(
+            &device,
+            &name,
+            remembered_addr,
+            prefer_front,
+        ) {
+            self.notify_peers_changed();
+        }
         self.reported(connection, reported);
         // Includes the new peer: its hello was built before it was added
         // here, so a change in between would otherwise never reach it.
@@ -1277,6 +1704,7 @@ mod tests {
                     binary: false,
                     device: "b".into(),
                     name: "B".into(),
+                    port: None,
                     devices: Vec::new(),
                 },
             )
@@ -1634,6 +2062,7 @@ mod tests {
             // display last_seen is capped to now, and forgetting still suppresses
             // replays of the exact same stale report.
             last_seen: now + 7200,
+            addresses: Vec::new(),
         };
         hub.reported(1, vec![stale_report.clone()]);
         let status = hub.status();
@@ -1659,6 +2088,7 @@ mod tests {
                 name: "cole-linux".into(),
                 connected: true,
                 last_seen: now,
+                addresses: Vec::new(),
             }],
         );
         assert_eq!(reloaded.status().devices.len(), 1);
@@ -1673,6 +2103,7 @@ mod tests {
                 name: "cole-linux".into(),
                 connected: false,
                 last_seen: unix_now() + 120,
+                addresses: Vec::new(),
             }],
         );
         assert_eq!(reloaded.status().devices.len(), 1);
@@ -1819,5 +2250,99 @@ mod tests {
             peer2.try_recv().map(|queued| (*queued.message).clone()),
             Ok(Message::Clip { id, text, .. }) if id == "cd" && text == "relay"
         ));
+    }
+
+    #[test]
+    fn rememberable_endpoints_and_local_hostnames_filter_safely() {
+        for accepted in [
+            "192.168.50.44:47820",
+            "10.0.0.8:47820",
+            "100.64.0.5:47820",
+            "169.254.1.2:47820",
+            "[fd7a:115c:a1e0::5]:47820",
+        ] {
+            assert_eq!(
+                parse_rememberable_endpoint(accepted).as_deref(),
+                Some(accepted),
+                "should accept {accepted}"
+            );
+        }
+        for rejected in [
+            "127.0.0.1:47820",
+            "[::1]:47820",
+            "8.8.8.8:47820",
+            "100.63.255.255:47820",
+            "100.128.0.0:47820",
+            "192.168.50.44:0",
+            "[fe80::1]:47820",
+        ] {
+            assert_eq!(
+                parse_rememberable_endpoint(rejected),
+                None,
+                "should reject {rejected}"
+            );
+        }
+        assert_eq!(
+            local_hostname_candidate("coles-Mac-Mini", 47820).as_deref(),
+            Some("coles-Mac-Mini.local:47820")
+        );
+        assert_eq!(
+            local_hostname_candidate("MacBook-Pro.local", 50000).as_deref(),
+            Some("MacBook-Pro.local:50000")
+        );
+        assert_eq!(local_hostname_candidate("coles-Mac-Mini", 0), None);
+        assert_eq!(local_hostname_candidate("iPhone", 47820), None);
+        assert_eq!(local_hostname_candidate("Cole's iPad", 47820), None);
+        assert_eq!(local_hostname_candidate("bad host name", 47820), None);
+        assert_eq!(local_hostname_candidate("-leading", 47820), None);
+    }
+
+    #[test]
+    fn devices_persist_and_merge_only_local_peer_addresses() {
+        let dir = std::env::temp_dir().join(format!(
+            "copyblip-addresses-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("devices.json");
+        let clipboard = Arc::new(MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "self".into(), "Linux".into(), clipboard.clone());
+        hub.remember_devices(path.clone());
+
+        assert!(hub.devices.lock().unwrap().saw_with_address(
+            "mac",
+            "coles-Mac-Mini",
+            Some("192.168.50.44:47820".into()),
+            true,
+        ));
+        // A later saw() without an address keeps previously verified endpoints.
+        hub.devices.lock().unwrap().saw("mac", "coles-Mac-Mini");
+        hub.reported(
+            1,
+            vec![Presence {
+                device: "mac".into(),
+                name: "coles-Mac-Mini".into(),
+                connected: true,
+                last_seen: unix_now(),
+                addresses: vec![
+                    "8.8.8.8:47820".into(),
+                    "127.0.0.1:47820".into(),
+                    "100.64.0.5:47820".into(),
+                ],
+            }],
+        );
+
+        let reloaded = Hub::new([0; 32], "self".into(), "Linux".into(), clipboard);
+        reloaded.remember_devices(path);
+        let targets = reloaded.remembered_targets();
+        assert_eq!(
+            targets.get("mac").unwrap(),
+            &vec![
+                "192.168.50.44:47820".to_owned(),
+                "100.64.0.5:47820".to_owned(),
+                "coles-Mac-Mini.local:47820".to_owned(),
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

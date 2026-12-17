@@ -49,6 +49,8 @@ pub enum Request {
     ClearHistory,
     /// Handled by the event loop, which quits once it's done.
     LeaveGroup,
+    /// Handled by the event loop, which exits cleanly.
+    Quit,
     OpenLog,
     CheckUpdate,
     InstallUpdate,
@@ -98,6 +100,7 @@ impl App {
             Request::DeleteClip { id } => self.hub.forget_clip(&id),
             Request::ClearHistory => self.hub.clear_history(),
             Request::LeaveGroup => self.leave()?,
+            Request::Quit => {}
             Request::OpenLog => open(&self.log)?,
             Request::CheckUpdate => self.updater.check_now(),
             Request::InstallUpdate => self.updater.install_now(),
@@ -282,6 +285,8 @@ mod tests {
         assert!(matches!(request, Request::Forget { device } if device == "abc"));
         let request: Request = serde_json::from_str(r#"{"cmd":"leaveGroup"}"#).unwrap();
         assert!(matches!(request, Request::LeaveGroup));
+        let request: Request = serde_json::from_str(r#"{"cmd":"quit"}"#).unwrap();
+        assert!(matches!(request, Request::Quit));
         let request: Request = serde_json::from_str(r#"{"cmd":"pause","on":true}"#).unwrap();
         assert!(matches!(request, Request::Pause { on: true }));
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"rm -rf"}"#).is_err());

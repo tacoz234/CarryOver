@@ -47,6 +47,9 @@ pub struct Presence {
     pub connected: bool,
     /// Seconds since the Unix epoch when the sender last saw it connected.
     pub last_seen: u64,
+    /// Local or VPN `ip:port` endpoints where this device was reached, if known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
 }
 
 /// The device that copied a clip. It travels with the clip as it's
@@ -65,6 +68,9 @@ pub enum Message {
         binary: bool,
         device: String,
         name: String,
+        /// The TCP port this device listens on, if it accepts connections.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
         /// The devices the sender knows about. Older versions leave it out.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         devices: Vec<Presence>,
@@ -389,12 +395,14 @@ mod tests {
                 name: "N".repeat(64),
                 connected: false,
                 last_seen: 1_800_000_000,
+                addresses: Vec::new(),
             })
             .collect();
         let hello = Message::Hello {
             binary: true,
             device: "0".repeat(36),
             name: "N".repeat(64),
+            port: None,
             devices,
         };
         let mut frame = Vec::new();
@@ -584,11 +592,13 @@ mod tests {
             binary: false,
             device: "a".into(),
             name: "Mac".into(),
+            port: None,
             devices: vec![Presence {
                 device: "b".into(),
                 name: "PC".into(),
                 connected: true,
                 last_seen: 5,
+                addresses: Vec::new(),
             }],
         };
         let json = serde_json::to_string(&hello).unwrap();
@@ -597,6 +607,30 @@ mod tests {
             r#"{"t":"hello","device":"a","name":"Mac","devices":[{"device":"b","name":"PC","connected":true,"last_seen":5}]}"#
         );
         assert_eq!(serde_json::from_str::<Message>(&json).unwrap(), hello);
+
+        let with_endpoints = Message::Hello {
+            binary: true,
+            device: "a".into(),
+            name: "Mac".into(),
+            port: Some(47820),
+            devices: vec![Presence {
+                device: "b".into(),
+                name: "PC".into(),
+                connected: true,
+                last_seen: 5,
+                addresses: vec!["192.168.50.44:47820".into()],
+            }],
+        };
+        let encoded = serde_json::to_string(&with_endpoints).unwrap();
+        assert!(encoded.contains(r#""port":47820"#), "{encoded}");
+        assert!(
+            encoded.contains(r#""addresses":["192.168.50.44:47820"]"#),
+            "{encoded}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Message>(&encoded).unwrap(),
+            with_endpoints
+        );
     }
 
     #[test]

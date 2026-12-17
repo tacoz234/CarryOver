@@ -22,6 +22,10 @@ pub enum UserEvent {
         x: i32,
         y: i32,
     },
+    #[cfg(target_os = "linux")]
+    TrayTogglePause,
+    #[cfg(target_os = "linux")]
+    TrayQuit,
     /// From another launch of Carryover.
     Control(crate::control::Command),
 }

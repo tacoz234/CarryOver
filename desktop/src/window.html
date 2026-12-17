@@ -69,7 +69,10 @@
   nav button:hover { background: var(--hover); }
   nav button.active { background: var(--accent); color: var(--accent-text); }
   nav svg { width: 18px; height: 18px; flex: none; }
-  nav .foot { margin-top: auto; padding: 0 10px; color: var(--muted); font-size: 12px; }
+  nav .foot { margin-top: auto; display: flex; flex-direction: column; gap: 6px; }
+  nav .version { padding: 0 10px; color: var(--muted); font-size: 12px; }
+  nav button.quit { color: var(--muted); cursor: pointer; }
+  nav button.quit:hover { color: var(--danger); background: var(--hover); }
   main { flex: 1; overflow-y: auto; padding: 26px 30px 30px; }
   section { display: none; max-width: 560px; }
   section.active { display: block; }
@@ -164,7 +167,13 @@
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
     Settings
   </button>
-  <div class="foot" id="version"></div>
+  <div class="foot">
+    <button type="button" class="quit" id="nav-quit">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></svg>
+      Quit Carryover
+    </button>
+    <div class="version" id="version"></div>
+  </div>
 </nav>
 
 <main>
@@ -234,6 +243,10 @@
         <div class="grow">Open at login<div class="sub">Start Carryover in the background when you sign in.</div></div>
         <span class="switch"><input type="checkbox" id="login"><span></span></span>
       </label>
+      <div class="row">
+        <div class="grow">Quit Carryover<div class="sub">Stop syncing and close Carryover completely.</div></div>
+        <button class="btn" id="quit-app">Quit Carryover</button>
+      </div>
     </div>
 
     <h3>Updates</h3>
@@ -454,7 +467,7 @@
   };
 
   function show(tab) {
-    for (const button of document.querySelectorAll("nav button")) {
+    for (const button of document.querySelectorAll("nav button[data-tab]")) {
       button.classList.toggle("active", button.dataset.tab === tab);
     }
     for (const section of document.querySelectorAll("section")) {
@@ -470,7 +483,7 @@
   }
   window.show = show;
 
-  for (const button of document.querySelectorAll("nav button")) {
+  for (const button of document.querySelectorAll("nav button[data-tab]")) {
     button.onclick = () => show(button.dataset.tab);
   }
   $("show-qr").onclick = () => { $("qr").hidden = false; $("qr-hidden").hidden = true; };
@@ -486,6 +499,14 @@
   $("update-action").onclick = () => send(state.update.state === "available" ? "installUpdate" : "checkUpdate");
   $("update-banner-install").onclick = () => send("installUpdate");
   $("open-log").onclick = () => send("openLog");
+  $("quit-app").onclick = () => send("quit");
+  $("nav-quit").onclick = () => send("quit");
+  document.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "q") {
+      event.preventDefault();
+      send("quit");
+    }
+  });
   // A second click confirms, since web view dialogs don't show everywhere.
   let clearTimer;
   $("clear-history").onclick = () => {

@@ -65,6 +65,7 @@ fn negotiated_peer_gets_empty_failure_ack_and_lossless_chunks() {
             &Message::Hello {
                 device: "mobile".into(),
                 name: "mobile".into(),
+                port: None,
                 devices: vec![],
                 binary: true,
             },
@@ -247,6 +248,7 @@ fn phone(
         binary: false,
         device: "phone".into(),
         name: "phone".into(),
+        port: None,
         devices: Vec::new(),
     };
     sealer.send(&mut stream, &hello).unwrap();
@@ -315,6 +317,7 @@ fn the_hello_tells_a_phone_who_is_online() {
         binary: false,
         device: "phone".into(),
         name: "phone".into(),
+        port: None,
         devices: Vec::new(),
     };
     sealer.send(&mut stream, &hello).unwrap();
@@ -573,6 +576,7 @@ fn interrupted_blob_recovers_without_applying_partial_image_or_acking() {
             &Message::Hello {
                 device: "sender".into(),
                 name: "sender".into(),
+                port: None,
                 devices: vec![],
                 binary: true,
             },
@@ -651,6 +655,7 @@ fn interrupted_blob_recovers_without_applying_partial_image_or_acking() {
             &Message::Hello {
                 device: "sender2".into(),
                 name: "sender2".into(),
+                port: None,
                 devices: vec![],
                 binary: true,
             },
@@ -677,4 +682,146 @@ fn interrupted_blob_recovers_without_applying_partial_image_or_acking() {
         }
     );
     wait_for_clip(&receiver_node, "recovered-after-interrupt");
+}
+
+#[test]
+fn remembered_peer_addresses_reconnect_without_discovery() {
+    let Some(ip) = if_addrs::get_if_addrs()
+        .unwrap()
+        .into_iter()
+        .find_map(|interface| match interface.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_private() && !ip.is_loopback() => Some(ip),
+            _ => None,
+        })
+    else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "copyblip-remembered-{}",
+        hex::encode(rand::random::<[u8; 8]>())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let devices_file = dir.join("devices.json");
+
+    let listener = TcpListener::bind((ip, 0)).unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let server_clip = Arc::new(MemoryClipboard::default());
+    // Name includes a space so this test exercises saved numeric endpoints
+    // exclusively without triggering any `.local` DNS lookup on the host.
+    let server = Hub::new(
+        KEY,
+        "mac-mini".into(),
+        "Test Mac Mini".into(),
+        server_clip.clone(),
+    );
+    server.serve(listener);
+    server.watch_clipboard();
+
+    // First session learns the server's address through a direct connection.
+    let first = Hub::new(
+        KEY,
+        "linux".into(),
+        "Test Linux".into(),
+        Arc::new(MemoryClipboard::default()),
+    );
+    first.remember_devices(devices_file.clone());
+    let initial = Arc::new(Mutex::new(vec![server_addr.to_string()]));
+    first.dial(initial.clone());
+    wait_for("initial connection", || {
+        first.is_connected("mac-mini") && server.is_connected("linux")
+    });
+    initial.lock().unwrap().clear();
+
+    // Simulate a restart reusing the same device ID with no pairing_addresses
+    // and no mDNS—only devices.json.
+    let restarted_clip = Arc::new(MemoryClipboard::default());
+    let restarted = Hub::new(
+        KEY,
+        "linux".into(),
+        "Test Linux".into(),
+        restarted_clip.clone(),
+    );
+    restarted.remember_devices(devices_file);
+    restarted.dial_remembered();
+    wait_for("reconnected via remembered address", || {
+        restarted.is_connected("mac-mini")
+    });
+
+    server_clip.copy("reconnected without mdns");
+    wait_for("clip after remembered reconnect", || {
+        restarted_clip.current().as_deref() == Some("reconnected without mdns")
+    });
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn device_dialer_skips_reassigned_peer_and_connects_to_expected_device() {
+    let wrong = node("other-pc", KEY);
+    let target = node("expected-mac", KEY);
+    let client = node("client", KEY);
+
+    // Simulates DHCP reassigning `expected-mac`'s old IP to `other-pc`:
+    // the device-specific dialer must reject `other-pc` and move on to `target`.
+    client.hub.dial_device(
+        "expected-mac".into(),
+        Arc::new(Mutex::new(vec![
+            wrong.address.to_string(),
+            target.address.to_string(),
+        ])),
+    );
+    wait_for("connected to expected device past reassigned address", || {
+        client.hub.is_connected("expected-mac") && target.hub.is_connected("client")
+    });
+    assert!(!client.hub.is_connected("other-pc"));
+}
+
+#[test]
+fn presence_gossips_peer_address_for_direct_reconnect() {
+    let Some(ip) = if_addrs::get_if_addrs()
+        .unwrap()
+        .into_iter()
+        .find_map(|interface| match interface.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_private() && !ip.is_loopback() => Some(ip),
+            _ => None,
+        })
+    else {
+        return;
+    };
+
+    let b_listener = TcpListener::bind((ip, 0)).unwrap();
+    let b_addr = b_listener.local_addr().unwrap();
+    let b = Hub::new(
+        KEY,
+        "dev-b".into(),
+        "Mac Mini".into(),
+        Arc::new(MemoryClipboard::default()),
+    );
+    b.serve(b_listener);
+
+    let a_listener = TcpListener::bind((ip, 0)).unwrap();
+    let a_addr = a_listener.local_addr().unwrap();
+    let a = Hub::new(
+        KEY,
+        "dev-a".into(),
+        "Laptop".into(),
+        Arc::new(MemoryClipboard::default()),
+    );
+    a.serve(a_listener);
+    a.dial(Arc::new(Mutex::new(vec![b_addr.to_string()])));
+    wait_for("a connected to b", || a.is_connected("dev-b"));
+
+    // c connects only to a, learns b's LAN endpoint from a's Presence, and
+    // connects directly to b via dial_remembered without mDNS.
+    let c = Hub::new(
+        KEY,
+        "dev-c".into(),
+        "Linux Desktop".into(),
+        Arc::new(MemoryClipboard::default()),
+    );
+    c.dial_remembered();
+    c.dial(Arc::new(Mutex::new(vec![a_addr.to_string()])));
+    wait_for("c directly connected to b via presence gossip", || {
+        c.is_connected("dev-b") && b.is_connected("dev-c")
+    });
 }

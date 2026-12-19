@@ -71,7 +71,10 @@ impl App {
     }
 
     pub fn invite_link(&self) -> String {
-        self.config.lock().unwrap().invite_link()
+        self.config
+            .lock()
+            .unwrap()
+            .invite_link_for_port(self.hub.listen_port())
     }
 
     fn save(&self, change: impl FnOnce(&mut Config)) -> Result<()> {

@@ -66,6 +66,7 @@ fn negotiated_peer_gets_empty_failure_ack_and_lossless_chunks() {
                 device: "mobile".into(),
                 name: "mobile".into(),
                 port: None,
+                addresses: vec![],
                 devices: vec![],
                 binary: true,
             },
@@ -249,6 +250,7 @@ fn phone(
         device: "phone".into(),
         name: "phone".into(),
         port: None,
+        addresses: Vec::new(),
         devices: Vec::new(),
     };
     sealer.send(&mut stream, &hello).unwrap();
@@ -318,6 +320,7 @@ fn the_hello_tells_a_phone_who_is_online() {
         device: "phone".into(),
         name: "phone".into(),
         port: None,
+        addresses: Vec::new(),
         devices: Vec::new(),
     };
     sealer.send(&mut stream, &hello).unwrap();
@@ -577,6 +580,7 @@ fn interrupted_blob_recovers_without_applying_partial_image_or_acking() {
                 device: "sender".into(),
                 name: "sender".into(),
                 port: None,
+                addresses: vec![],
                 devices: vec![],
                 binary: true,
             },
@@ -656,6 +660,7 @@ fn interrupted_blob_recovers_without_applying_partial_image_or_acking() {
                 device: "sender2".into(),
                 name: "sender2".into(),
                 port: None,
+                addresses: vec![],
                 devices: vec![],
                 binary: true,
             },
@@ -824,4 +829,96 @@ fn presence_gossips_peer_address_for_direct_reconnect() {
     wait_for("c directly connected to b via presence gossip", || {
         c.is_connected("dev-b") && b.is_connected("dev-c")
     });
+}
+
+#[test]
+fn hello_and_endpoints_persist_tailscale_addresses_and_gossip_updates() {
+    let dir = std::env::temp_dir().join(format!(
+        "copyblip-tailscale-sync-{}",
+        hex::encode(rand::random::<[u8; 8]>())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let devices_path = dir.join("devices.json");
+
+    let desktop = node("desktop", KEY);
+    desktop.hub.remember_devices(devices_path.clone());
+    let observer = node("observer", KEY);
+    connect(&desktop, &observer);
+    wait_for("observer connected", || desktop.hub.peer_count() == 1);
+
+    let mut stream = TcpStream::connect(desktop.address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (mut sealer, mut opener) = handshake(&mut stream, &KEY, Role::Initiator).unwrap();
+    sealer
+        .send(
+            &mut stream,
+            &Message::Hello {
+                binary: true,
+                device: "macbook".into(),
+                name: "MacBook".into(),
+                port: Some(47820),
+                addresses: vec![
+                    "192.168.50.35:47820".into(),
+                    "100.64.0.9:47820".into(),
+                    "8.8.8.8:47820".into(),
+                ],
+                devices: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        opener.recv(&mut stream).unwrap(),
+        Message::Hello { .. }
+    ));
+
+    wait_for("macbook tailscale address persisted", || {
+        std::fs::read_to_string(&devices_path)
+            .ok()
+            .is_some_and(|json| {
+                json.contains("100.64.0.9:47820")
+                    && json.contains("192.168.50.35:47820")
+                    && !json.contains("8.8.8.8:47820")
+            })
+    });
+
+    // Simulate Tailscale coming up with a new address while already connected.
+    sealer
+        .send(
+            &mut stream,
+            &Message::Endpoints {
+                addresses: vec!["100.100.10.11:47820".into(), "127.0.0.1:47820".into()],
+            },
+        )
+        .unwrap();
+    wait_for("updated tailscale address persisted", || {
+        std::fs::read_to_string(&devices_path)
+            .ok()
+            .is_some_and(|json| {
+                json.contains("100.100.10.11:47820") && !json.contains("127.0.0.1:47820")
+            })
+    });
+
+    // Observer should have learned MacBook's Tailscale address via presence gossip.
+    let observer_devices = dir.join("observer-devices.json");
+    observer.hub.remember_devices(observer_devices.clone());
+    // Send one more update so observer persists after remember_devices is attached.
+    sealer
+        .send(
+            &mut stream,
+            &Message::Endpoints {
+                addresses: vec!["100.100.10.12:47820".into()],
+            },
+        )
+        .unwrap();
+    wait_for("observer learned tailscale address", || {
+        std::fs::read_to_string(&observer_devices)
+            .ok()
+            .is_some_and(|json| json.contains("100.100.10.12:47820"))
+    });
+
+    drop(stream);
+    wait_for("macbook disconnected", || desktop.hub.peer_count() == 1);
+    let _ = std::fs::remove_dir_all(dir);
 }

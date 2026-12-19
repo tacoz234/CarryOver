@@ -39,6 +39,12 @@ struct Items {
     menu: Menu,
     /// The title, which also says when syncing is paused.
     header: MenuItem,
+    /// Right under the header while macOS keeps Carryover off the local
+    /// network; opens the setting that lets it on.
+    #[cfg(target_os = "macos")]
+    network: MenuItem,
+    #[cfg(target_os = "macos")]
+    network_shown: bool,
     /// One row per device, between the header and Add a Device.
     devices: Vec<IconMenuItem>,
     /// Stands in for the device rows before any device has connected.
@@ -77,11 +83,21 @@ pub fn run(app: Arc<App>, dir: &std::path::Path, open_window: bool) -> ! {
         }
     };
     crate::install::note_version();
+    #[cfg(target_os = "macos")]
+    if let Err(error) = crate::autostart::refresh() {
+        eprintln!("couldn't update the login item: {error:#}");
+    }
+    #[cfg(target_os = "macos")]
+    let network = crate::netcheck::watch();
 
     #[cfg(not(target_os = "linux"))]
     let mut items = Items {
         menu: Menu::new(),
         header: MenuItem::new("Carryover", false, None),
+        #[cfg(target_os = "macos")]
+        network: MenuItem::new("⚠︎ Allow Local Network Access…", true, None),
+        #[cfg(target_os = "macos")]
+        network_shown: false,
         devices: Vec::new(),
         no_devices: MenuItem::new("No devices yet", false, None),
         activity: MenuItem::new("Nothing synced yet", false, None),
@@ -320,6 +336,10 @@ pub fn run(app: Arc<App>, dir: &std::path::Path, open_window: bool) -> ! {
                 eprintln!("quit from the tray");
                 exit = Some(0);
             }
+            #[cfg(target_os = "macos")]
+            if event.id == items.network.id() {
+                crate::netcheck::open_settings();
+            }
         }
         // On Windows, clicking the icon, with either button, opens or
         // closes the panel.
@@ -472,10 +492,28 @@ pub fn run(app: Arc<App>, dir: &std::path::Path, open_window: bool) -> ! {
                     shown.push(text);
                 }
             }
+            #[cfg(target_os = "macos")]
+            {
+                let blocked = network.load(std::sync::atomic::Ordering::Relaxed);
+                if blocked != items.network_shown {
+                    if blocked {
+                        let _ = items.menu.insert(&items.network, 1);
+                    } else {
+                        let _ = items.menu.remove(&items.network);
+                    }
+                    items.network_shown = blocked;
+                    // Redraws the header and tooltip.
+                    shown.clear();
+                }
+            }
             #[cfg(not(target_os = "linux"))]
             {
+                #[cfg(target_os = "macos")]
+                let blocked = items.network_shown;
+                #[cfg(not(target_os = "macos"))]
+                let blocked = false;
                 let mut lines = vec![
-                    header_line(&status),
+                    header_line(&status, blocked),
                     activity_line(&status),
                     update_line(&app.updater.state()),
                     status.paused.to_string(),
@@ -491,7 +529,12 @@ pub fn run(app: Arc<App>, dir: &std::path::Path, open_window: bool) -> ! {
                     items.activity.set_text(&lines[1]);
                     items.update.set_text(&lines[2]);
                     items.pause.set_checked(status.paused);
-                    let _ = tray.set_tooltip(Some(tooltip(&status)));
+                    let any_connected = status.devices.iter().any(|device| device.connected);
+                    let _ = tray.set_tooltip(Some(if blocked && !any_connected {
+                        "Carryover: can't reach the local network".to_owned()
+                    } else {
+                        tooltip(&status)
+                    }));
                     shown = lines;
                 }
             }
@@ -574,12 +617,17 @@ fn edit_menu() {
 /// Replaces the device rows, which sit right after the header.
 #[cfg(not(target_os = "linux"))]
 fn set_devices(items: &mut Items, devices: &[DeviceStatus]) {
+    // After the header, and the Local Network warning when it shows.
+    #[cfg(target_os = "macos")]
+    let first = 1 + usize::from(items.network_shown);
+    #[cfg(not(target_os = "macos"))]
+    let first = 1;
     for row in items.devices.drain(..) {
         let _ = items.menu.remove(&row);
     }
     let _ = items.menu.remove(&items.no_devices);
     if devices.is_empty() {
-        let _ = items.menu.insert(&items.no_devices, 1);
+        let _ = items.menu.insert(&items.no_devices, first);
         return;
     }
     for (index, device) in devices.iter().enumerate() {
@@ -589,7 +637,7 @@ fn set_devices(items: &mut Items, devices: &[DeviceStatus]) {
             Some(picture(Kind::of(&device.name), device.connected)),
             None,
         );
-        let _ = items.menu.insert(&row, 1 + index);
+        let _ = items.menu.insert(&row, first + index);
         items.devices.push(row);
     }
 }
@@ -607,16 +655,18 @@ fn device_key(device: &DeviceStatus) -> String {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn header_line(status: &Status) -> String {
-    if status.paused {
+fn header_line(status: &Status, blocked: bool) -> String {
+    let online = status
+        .devices
+        .iter()
+        .filter(|device| device.connected)
+        .count();
+    if blocked && online == 0 {
+        "Carryover · Can't reach other devices".to_owned()
+    } else if status.paused {
         "Carryover · Paused".to_owned()
     } else {
-        match status
-            .devices
-            .iter()
-            .filter(|device| device.connected)
-            .count()
-        {
+        match online {
             0 => "Carryover".to_owned(),
             n => format!("Carryover · {n} online"),
         }

@@ -40,6 +40,7 @@ const MAX_ORIGIN_NAME: usize = 256;
 const MAX_FORGOTTEN: usize = 128;
 const MAX_PEER_ADDRESSES: usize = 8;
 const MAX_PRESENCE_ADDRESSES: usize = 4;
+const MAX_INCOMING_ADDRESSES: usize = 64;
 const MAX_PRESENCE_DEVICES: usize = 64;
 const MAX_REMEMBERED_DIALERS: usize = 32;
 
@@ -181,21 +182,151 @@ fn local_hostname_candidate(name: &str, port: u16) -> Option<String> {
     Some(format!("{label}.local:{port}"))
 }
 
-fn push_address(addresses: &mut Vec<String>, address: String, prefer_front: bool) -> bool {
-    if prefer_front {
-        if addresses.first().is_some_and(|first| first == &address) {
-            return false;
+fn is_vpn_endpoint(text: &str) -> bool {
+    matches!(
+        text.parse::<SocketAddr>(),
+        Ok(SocketAddr::V4(v4)) if is_shared_range_v4(*v4.ip())
+    )
+}
+
+/// Keeps up to `limit` unique rememberable endpoints in their existing order,
+/// reserving slots for mesh-VPN (`100.64.0.0/10`) endpoints so LAN or virtual
+/// adapters never crowd out Tailscale addresses.
+fn select_endpoints(addresses: &[String], limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut valid = Vec::new();
+    for entry in addresses.iter().take(MAX_INCOMING_ADDRESSES) {
+        if let Some(clean) = parse_rememberable_endpoint(entry)
+            && seen.insert(clean.clone())
+        {
+            valid.push(clean);
         }
+    }
+    if valid.len() <= limit {
+        return valid;
+    }
+    let non_vpn_count = valid.iter().filter(|addr| !is_vpn_endpoint(addr)).count();
+    let vpn_count = valid.len() - non_vpn_count;
+    let vpn_quota = vpn_count.min(limit.saturating_sub(non_vpn_count).max(limit / 2));
+    let non_vpn_quota = limit.saturating_sub(vpn_quota);
+    let mut vpn_taken = 0;
+    let mut non_vpn_taken = 0;
+    let mut chosen = Vec::with_capacity(limit);
+    for addr in valid {
+        if is_vpn_endpoint(&addr) {
+            if vpn_taken < vpn_quota {
+                vpn_taken += 1;
+                chosen.push(addr);
+            }
+        } else if non_vpn_taken < non_vpn_quota {
+            non_vpn_taken += 1;
+            chosen.push(addr);
+        }
+    }
+    chosen
+}
+
+/// Skips well-known virtual bridge/VM interfaces when advertising our own LAN
+/// addresses (e.g. Docker `172.17.0.1` or Hyper-V vEthernet), while never
+/// filtering Tailscale/mesh-VPN (`100.64.0.0/10`) interfaces such as `utun`.
+fn is_virtual_interface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "vmnet",
+        "vboxnet",
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "bridge",
+        "awdl",
+        "llw",
+        "anpi",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix) || lower.contains("vethernet"))
+}
+
+/// Selects this device's own dialable IPv4 LAN and mesh-VPN (`100.64.0.0/10`)
+/// endpoints for the IPv4 listener on `port`.
+fn select_own_endpoints(ips: impl IntoIterator<Item = IpAddr>, port: u16) -> Vec<String> {
+    if port == 0 {
+        return Vec::new();
+    }
+    let mut endpoints: Vec<SocketAddr> = ips
+        .into_iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) if v4.is_private() || is_shared_range_v4(v4) => {
+                Some(SocketAddr::from((v4, port)))
+            }
+            _ => None,
+        })
+        .collect();
+    endpoints.sort_by(|a, b| {
+        endpoint_priority(a)
+            .cmp(&endpoint_priority(b))
+            .then_with(|| a.to_string().cmp(&b.to_string()))
+    });
+    endpoints.dedup();
+    let raw: Vec<String> = endpoints.into_iter().map(|addr| addr.to_string()).collect();
+    select_endpoints(&raw, MAX_PEER_ADDRESSES)
+}
+
+/// Orders remembered numeric endpoints so the first (most recently verified)
+/// address stays first, and remaining LAN and mesh-VPN (`100.64/10`) addresses
+/// are interleaved so Tailscale is never stuck behind multiple dead LAN IPs.
+fn order_dial_endpoints(endpoints: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if endpoints.len() <= 1 {
+        return endpoints;
+    }
+    let mut iter = endpoints.into_iter();
+    let first = iter.next().unwrap();
+    let mut rest: Vec<SocketAddr> = iter.collect();
+    rest.sort_by_key(endpoint_priority);
+    let mut vpn = VecDeque::new();
+    let mut other = VecDeque::new();
+    for addr in rest {
+        if matches!(addr, SocketAddr::V4(v4) if is_shared_range_v4(*v4.ip())) {
+            vpn.push_back(addr);
+        } else {
+            other.push_back(addr);
+        }
+    }
+    let mut ordered = Vec::with_capacity(1 + vpn.len() + other.len());
+    ordered.push(first);
+    // Start alternating with the opposite class from `first` so a dead LAN
+    // address falls over to Tailscale immediately on the second attempt.
+    let mut next_vpn = !matches!(first, SocketAddr::V4(v4) if is_shared_range_v4(*v4.ip()));
+    while !vpn.is_empty() || !other.is_empty() {
+        let pick = if next_vpn {
+            vpn.pop_front().or_else(|| other.pop_front())
+        } else {
+            other.pop_front().or_else(|| vpn.pop_front())
+        };
+        if let Some(addr) = pick {
+            ordered.push(addr);
+        }
+        next_vpn = !next_vpn;
+    }
+    ordered
+}
+
+fn push_address(addresses: &mut Vec<String>, address: String, prefer_front: bool) -> bool {
+    let before = addresses.clone();
+    if prefer_front {
         addresses.retain(|known| known != &address);
         addresses.insert(0, address);
-        addresses.truncate(MAX_PEER_ADDRESSES);
-        return true;
+    } else if !addresses.contains(&address) {
+        addresses.push(address);
     }
-    if addresses.contains(&address) || addresses.len() >= MAX_PEER_ADDRESSES {
-        return false;
-    }
-    addresses.push(address);
-    true
+    *addresses = select_endpoints(addresses, MAX_PEER_ADDRESSES);
+    *addresses != before
 }
 
 #[derive(Default)]
@@ -208,6 +339,7 @@ struct State {
     /// Answers `Latest` requests.
     last_clip: Option<Arc<Message>>,
     peers: HashMap<u64, Peer>,
+    live_sockets: HashMap<u64, (IpAddr, TcpStream)>,
     last_activity: Option<Activity>,
     next_connection: u64,
 }
@@ -376,20 +508,46 @@ impl Devices {
         address: Option<String>,
         prefer_front: bool,
     ) -> bool {
+        self.saw_with_addresses(device, name, address.map(|a| (a, prefer_front)), &[])
+    }
+
+    fn saw_with_addresses(
+        &mut self,
+        device: &str,
+        name: &str,
+        observed: Option<(String, bool)>,
+        advertised: &[String],
+    ) -> bool {
         if !crate::config::is_valid_device_id(device) {
             return false;
         }
         let name = clipped_device_name(name);
         let cleared = self.forgotten.remove(device).is_some();
-        let mut addresses = self
+        let existing = self
             .known
             .get(device)
-            .map(|existing| existing.addresses.clone())
+            .map(|known| known.addresses.clone())
             .unwrap_or_default();
-        addresses.retain(|entry| parse_rememberable_endpoint(entry).is_some());
-        let addr_changed = address
-            .and_then(|addr| parse_rememberable_endpoint(&addr))
-            .is_some_and(|addr| push_address(&mut addresses, addr, prefer_front));
+        let mut combined = Vec::new();
+        let mut fallback_observed = None;
+        if let Some((addr, prefer_front)) = observed
+            && let Some(clean) = parse_rememberable_endpoint(&addr)
+        {
+            if prefer_front {
+                combined.push(clean);
+            } else {
+                fallback_observed = Some(clean);
+            }
+        }
+        // Fresh self-advertised endpoints take priority over stale cached ones
+        // while keeping a verified observed socket address at the front.
+        combined.extend(select_endpoints(advertised, MAX_PEER_ADDRESSES));
+        combined.extend(existing.iter().cloned());
+        if let Some(clean) = fallback_observed {
+            combined.push(clean);
+        }
+        let addresses = select_endpoints(&combined, MAX_PEER_ADDRESSES);
+        let addr_changed = addresses != existing;
         let is_new = !self.known.contains_key(device);
         self.known.insert(
             device.to_owned(),
@@ -405,6 +563,21 @@ impl Devices {
             self.save_forgotten();
         }
         is_new || addr_changed || cleared
+    }
+
+    fn add_addresses(&mut self, device: &str, advertised: &[String]) -> bool {
+        let Some(known) = self.known.get_mut(device) else {
+            return false;
+        };
+        let mut combined = select_endpoints(advertised, MAX_PEER_ADDRESSES);
+        combined.extend(known.addresses.iter().cloned());
+        let updated = select_endpoints(&combined, MAX_PEER_ADDRESSES);
+        if updated == known.addresses {
+            return false;
+        }
+        known.addresses = updated;
+        self.save();
+        true
     }
 
     fn forget(&mut self, device: &str) {
@@ -473,12 +646,7 @@ impl Devices {
                 known.reported_last_seen = Some(report.last_seen);
                 changed = true;
             }
-            for address in report
-                .addresses
-                .iter()
-                .filter_map(|entry| parse_rememberable_endpoint(entry))
-                .take(MAX_PRESENCE_ADDRESSES)
-            {
+            for address in select_endpoints(&report.addresses, MAX_PRESENCE_ADDRESSES) {
                 if push_address(&mut known.addresses, address, false) {
                     changed = true;
                     targets_changed = true;
@@ -498,7 +666,7 @@ impl Devices {
         if let Some(path) = &self.path {
             let result = serde_json::to_vec_pretty(&self.known)
                 .map_err(anyhow::Error::from)
-                .and_then(|json| crate::config::write_private(path, &json));
+                .and_then(|json| crate::config::write_private_atomic(path, &json));
             if let Err(error) = result {
                 eprintln!("couldn't save the device list: {error:#}");
             }
@@ -517,7 +685,7 @@ impl Devices {
             } else {
                 serde_json::to_vec_pretty(&self.forgotten)
                     .map_err(anyhow::Error::from)
-                    .and_then(|json| crate::config::write_private(&path, &json))
+                    .and_then(|json| crate::config::write_private_atomic(&path, &json))
             };
             if let Err(error) = result {
                 eprintln!("couldn't save forgotten devices: {error:#}");
@@ -541,6 +709,7 @@ pub struct Hub {
     state: Mutex<State>,
     paused: AtomicBool,
     listen_port: AtomicU16,
+    last_own_addresses: Mutex<Vec<String>>,
     devices: Mutex<Devices>,
     peers_wakeup: (Mutex<u64>, Condvar),
     pub history: Mutex<History>,
@@ -622,6 +791,7 @@ impl Hub {
             state: Mutex::new(State::default()),
             paused: AtomicBool::new(false),
             listen_port: AtomicU16::new(0),
+            last_own_addresses: Mutex::new(Vec::new()),
             devices: Mutex::new(Devices::default()),
             peers_wakeup: (Mutex::new(0), Condvar::new()),
             history: Mutex::new(History::default()),
@@ -642,6 +812,10 @@ impl Hub {
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn listen_port(&self) -> u16 {
+        self.listen_port.load(Ordering::Relaxed)
     }
 
     fn notify_peers_changed(&self) {
@@ -769,17 +943,64 @@ impl Hub {
                 name: clipped_device_name(&known.name),
                 connected: live.contains(id.as_str()),
                 last_seen: known.last_seen,
-                addresses: known
-                    .addresses
-                    .iter()
-                    .filter_map(|entry| parse_rememberable_endpoint(entry))
-                    .take(MAX_PRESENCE_ADDRESSES)
-                    .collect(),
+                addresses: select_endpoints(&known.addresses, MAX_PRESENCE_ADDRESSES),
             })
             .collect();
         entries.sort_by_key(|entry| std::cmp::Reverse((entry.connected, entry.last_seen)));
         entries.truncate(MAX_PRESENCE_DEVICES);
         entries
+    }
+
+    /// Returns this device's own dialable local and VPN `ip:port` endpoints.
+    fn own_addresses(&self) -> Vec<String> {
+        let port = self.listen_port.load(Ordering::Relaxed);
+        let ips = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|iface| match iface.ip() {
+                IpAddr::V4(v4) if is_shared_range_v4(v4) => true,
+                _ => !is_virtual_interface_name(&iface.name),
+            })
+            .map(|iface| iface.ip());
+        select_own_endpoints(ips, port)
+    }
+
+    /// Drops sockets bound to disappeared local interfaces, broadcasts updated
+    /// own IPv4 endpoints when they actually changed, and wakes backed-off
+    /// dialers without churning on unrelated IPv6 address rotations.
+    pub fn local_addresses_changed(&self) {
+        let current_ips: HashSet<IpAddr> = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|iface| iface.ip())
+            .collect();
+        let mut dropped_dead = false;
+        {
+            let state = self.state.lock().unwrap();
+            for (local_ip, socket) in state.live_sockets.values() {
+                if !local_ip.is_loopback() && !current_ips.contains(local_ip) {
+                    let _ = socket.shutdown(Shutdown::Both);
+                    dropped_dead = true;
+                }
+            }
+        }
+        let addresses = self.own_addresses();
+        let own_changed = {
+            let mut last = self.last_own_addresses.lock().unwrap();
+            if *last == addresses {
+                false
+            } else {
+                *last = addresses.clone();
+                true
+            }
+        };
+        if own_changed && !addresses.is_empty() {
+            let state = self.state.lock().unwrap();
+            state.broadcast(&Arc::new(Message::Endpoints { addresses }), None);
+        }
+        if own_changed || dropped_dead {
+            self.notify_peers_changed();
+        }
     }
 
     /// Tells peers what changed, after a connection starts or ends.
@@ -1213,6 +1434,8 @@ impl Hub {
         };
         thread::spawn(move || {
             let mut delay = Duration::from_millis(250);
+            let mut failures = Failures::default();
+            let mut seen_generation = *hub.peers_wakeup.0.lock().unwrap();
             loop {
                 let addresses = targets.lock().unwrap().clone();
                 if addresses.is_empty() {
@@ -1239,11 +1462,15 @@ impl Hub {
                     }
                 }
                 if local_only {
-                    numeric.sort_by_key(endpoint_priority);
+                    numeric = order_dial_endpoints(numeric);
                 }
+                let sweep_generation = *hub.peers_wakeup.0.lock().unwrap();
                 let mut attempted = Vec::new();
                 let mut connected_expected = false;
-                let try_endpoint = |address: SocketAddr, attempted: &mut Vec<SocketAddr>| -> Option<bool> {
+                let try_endpoint = |address: SocketAddr,
+                                    attempted: &mut Vec<SocketAddr>,
+                                    failures: &mut Failures|
+                 -> Option<bool> {
                     if attempted.contains(&address) {
                         return Some(false);
                     }
@@ -1254,8 +1481,16 @@ impl Hub {
                     if device.as_deref().is_some_and(|id| hub.is_connected(id)) {
                         return Some(true);
                     }
-                    let Ok(stream) = TcpStream::connect_timeout(&address, timeout) else {
-                        return Some(false);
+                    let key = address.to_string();
+                    let stream = match TcpStream::connect_timeout(&address, timeout) {
+                        Ok(stream) => {
+                            failures.cleared(&key);
+                            stream
+                        }
+                        Err(error) => {
+                            failures.failed(&key, "can't reach", &error);
+                            return Some(false);
+                        }
                     };
                     let mut established = false;
                     if let Err(error) = hub.run_connection(
@@ -1271,7 +1506,10 @@ impl Hub {
                 };
 
                 for address in numeric {
-                    match try_endpoint(address, &mut attempted) {
+                    if *hub.peers_wakeup.0.lock().unwrap() != sweep_generation {
+                        break;
+                    }
+                    match try_endpoint(address, &mut attempted, &mut failures) {
                         None => return,
                         Some(true) => {
                             connected_expected = true;
@@ -1290,18 +1528,23 @@ impl Hub {
                             connected_expected = true;
                             break;
                         }
-                        let mut resolved: Vec<SocketAddr> = host
-                            .to_socket_addrs()
-                            .ok()
-                            .into_iter()
-                            .flatten()
-                            .filter(|addr| !local_only || rememberable_endpoint(*addr).is_some())
-                            .collect();
+                        let mut resolved: Vec<SocketAddr> = match host.to_socket_addrs() {
+                            Ok(found) => {
+                                failures.cleared(&host);
+                                found
+                                    .filter(|addr| !local_only || rememberable_endpoint(*addr).is_some())
+                                    .collect()
+                            }
+                            Err(error) => {
+                                failures.failed(&host, "couldn't look up", &error);
+                                continue;
+                            }
+                        };
                         if local_only {
                             resolved.sort_by_key(endpoint_priority);
                         }
                         for address in resolved {
-                            match try_endpoint(address, &mut attempted) {
+                            match try_endpoint(address, &mut attempted, &mut failures) {
                                 None => return,
                                 Some(true) => {
                                     connected_expected = true;
@@ -1316,8 +1559,19 @@ impl Hub {
                 if connected_expected {
                     delay = Duration::from_millis(250);
                 }
-                thread::sleep(delay);
-                delay = (delay * 2).min(max_retry);
+                let (lock, condvar) = &hub.peers_wakeup;
+                let guard = lock.lock().unwrap();
+                let guard = if *guard != seen_generation {
+                    guard
+                } else {
+                    condvar.wait_timeout(guard, delay).unwrap().0
+                };
+                if *guard != seen_generation {
+                    seen_generation = *guard;
+                    delay = Duration::from_millis(250);
+                } else {
+                    delay = (delay * 2).min(max_retry);
+                }
             }
         });
     }
@@ -1342,6 +1596,7 @@ impl Hub {
         let (mut sealer, mut opener) = handshake(&mut timed, &self.key, role)?;
         let devices = self.presence(&self.state.lock().unwrap());
         let own_port = self.listen_port.load(Ordering::Relaxed);
+        let own_addresses = self.own_addresses();
         sealer.send(
             &mut timed,
             &Message::Hello {
@@ -1349,6 +1604,7 @@ impl Hub {
                 device: self.device.clone(),
                 name: self.name.clone(),
                 port: (own_port > 0).then_some(own_port),
+                addresses: own_addresses,
                 devices,
             },
         )?;
@@ -1359,6 +1615,7 @@ impl Hub {
             device,
             name,
             port: peer_port,
+            addresses: peer_addresses,
             devices: reported,
         } = opener.recv_limited(&mut timed, MAX_HELLO_FRAME)?
         else {
@@ -1377,6 +1634,13 @@ impl Hub {
         }
         stream.set_write_timeout(Some(READ_TIMEOUT))?;
         stream.set_read_timeout(Some(READ_TIMEOUT))?;
+        // Clone before registering in `state.peers` so a clone error can never
+        // leave a permanently connected phantom peer behind.
+        let writer_stream = stream.try_clone()?;
+        let live_socket = stream
+            .local_addr()
+            .ok()
+            .and_then(|addr| stream.try_clone().ok().map(|sock| (addr.ip(), sock)));
 
         let (sender, receiver) = mpsc::sync_channel(64);
         let connection = {
@@ -1394,6 +1658,9 @@ impl Hub {
                     reported: Vec::new(),
                 },
             );
+            if let Some(entry) = live_socket {
+                state.live_sockets.insert(connection, entry);
+            }
             connection
         };
         *established = true;
@@ -1416,11 +1683,12 @@ impl Hub {
                 _ => (None, false),
             },
         };
-        if self.devices.lock().unwrap().saw_with_address(
+        let peer_addresses = select_endpoints(&peer_addresses, MAX_PEER_ADDRESSES);
+        if self.devices.lock().unwrap().saw_with_addresses(
             &device,
             &name,
-            remembered_addr,
-            prefer_front,
+            remembered_addr.map(|addr| (addr, prefer_front)),
+            &peer_addresses,
         ) {
             self.notify_peers_changed();
         }
@@ -1429,7 +1697,6 @@ impl Hub {
         // here, so a change in between would otherwise never reach it.
         self.announce(None);
 
-        let writer_stream = stream.try_clone()?;
         let writer = thread::spawn(move || write_loop(writer_stream, sealer, receiver, binary));
         let result = match self.read_loop(&mut stream, &mut opener, connection, binary) {
             // The peer hung up between frames, which is how phones finish.
@@ -1443,7 +1710,11 @@ impl Hub {
             other => other,
         };
 
-        self.state.lock().unwrap().peers.remove(&connection);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.peers.remove(&connection);
+            state.live_sockets.remove(&connection);
+        }
         self.devices.lock().unwrap().saw(&device, &name);
         self.announce(None);
         let _ = stream.shutdown(Shutdown::Both);
@@ -1478,6 +1749,30 @@ impl Hub {
                 }
                 Message::Devices { devices } => {
                     self.reported(connection, devices);
+                    continue;
+                }
+                Message::Endpoints { addresses } => {
+                    let advertised = select_endpoints(&addresses, MAX_PEER_ADDRESSES);
+                    if advertised.is_empty() {
+                        continue;
+                    }
+                    let peer_device = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .peers
+                        .get(&connection)
+                        .map(|peer| peer.device.clone());
+                    if let Some(peer_device) = peer_device
+                        && self
+                            .devices
+                            .lock()
+                            .unwrap()
+                            .add_addresses(&peer_device, &advertised)
+                    {
+                        self.notify_peers_changed();
+                        self.announce(Some(connection));
+                    }
                     continue;
                 }
                 Message::Ping | Message::Unknown | Message::Empty => continue,
@@ -1530,6 +1825,42 @@ impl Hub {
                 None => {}
             }
         }
+    }
+}
+
+/// Why each address a dialer tries last failed, so the log says when one
+/// starts failing or fails differently, not every few seconds while a
+/// device sleeps.
+#[derive(Default)]
+struct Failures(HashMap<String, String>);
+
+impl Failures {
+    fn failed(&mut self, target: &str, what: &str, error: &std::io::Error) {
+        if let Some(line) = self.note(target, what, error) {
+            eprintln!("{line}");
+        }
+    }
+
+    /// The line to log, if this failure is news.
+    fn note(&mut self, target: &str, what: &str, error: &std::io::Error) -> Option<String> {
+        let reason = format!("{what}: {error}");
+        if self.0.get(target) == Some(&reason) {
+            return None;
+        }
+        self.0.insert(target.to_owned(), reason);
+        let mut line = format!("{what} {target}: {error}");
+        // How macOS reports an app it keeps off the local network, though an
+        // ordinary routing problem looks the same.
+        if cfg!(target_os = "macos") && error.raw_os_error() == Some(65) {
+            line.push_str(
+                " (if this keeps happening, check System Settings › Privacy & Security › Local Network)",
+            );
+        }
+        Some(line)
+    }
+
+    fn cleared(&mut self, target: &str) {
+        self.0.remove(target);
     }
 }
 
@@ -1597,6 +1928,19 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn dial_failures_are_logged_once_until_they_change() {
+        let mut failures = Failures::default();
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert!(failures.note("a:1", "can't reach", &refused).is_some());
+        assert!(failures.note("a:1", "can't reach", &refused).is_none());
+        assert!(failures.note("b:1", "can't reach", &refused).is_some());
+        assert!(failures.note("a:1", "can't reach", &timeout).is_some());
+        failures.cleared("a:1");
+        assert!(failures.note("a:1", "can't reach", &timeout).is_some());
     }
 
     #[test]
@@ -1705,6 +2049,7 @@ mod tests {
                     device: "b".into(),
                     name: "B".into(),
                     port: None,
+                    addresses: Vec::new(),
                     devices: Vec::new(),
                 },
             )
@@ -2344,5 +2689,93 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vpn_endpoints_survive_lan_crowding_and_own_selection() {
+        let crowded = vec![
+            "192.168.50.10:47820".to_owned(),
+            "172.17.0.1:47820".to_owned(),
+            "172.18.0.1:47820".to_owned(),
+            "172.19.0.1:47820".to_owned(),
+            "172.20.0.1:47820".to_owned(),
+            "100.64.0.7:47820".to_owned(),
+        ];
+        assert_eq!(
+            select_endpoints(&crowded, MAX_PRESENCE_ADDRESSES),
+            vec![
+                "192.168.50.10:47820",
+                "172.17.0.1:47820",
+                "172.18.0.1:47820",
+                "100.64.0.7:47820",
+            ]
+        );
+
+        let own = select_own_endpoints(
+            [
+                IpAddr::from([127, 0, 0, 1]),
+                IpAddr::from([8, 8, 8, 8]),
+                IpAddr::from([0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1]),
+                IpAddr::from([100, 64, 0, 7]),
+                IpAddr::from([192, 168, 50, 10]),
+            ],
+            47820,
+        );
+        assert_eq!(own, vec!["192.168.50.10:47820", "100.64.0.7:47820"]);
+        assert!(select_own_endpoints([IpAddr::from([100, 64, 0, 7])], 0).is_empty());
+
+        let mut list: Vec<String> = (1..=MAX_PEER_ADDRESSES)
+            .map(|i| format!("172.17.0.{i}:47820"))
+            .collect();
+        assert!(push_address(&mut list, "100.64.0.7:47820".into(), false));
+        assert_eq!(list.len(), MAX_PEER_ADDRESSES);
+        assert!(list.contains(&"100.64.0.7:47820".to_owned()));
+        assert!(!push_address(&mut list, "172.17.0.99:47820".into(), false));
+
+        // Fresh direct advertisements must evict stale VPN addresses instead of
+        // being dropped behind them.
+        let mut devices = Devices::default();
+        let stale: Vec<String> = (1..=4)
+            .map(|i| format!("192.168.50.{i}:47820"))
+            .chain((1..=4).map(|i| format!("100.64.0.{i}:47820")))
+            .collect();
+        assert!(devices.saw_with_addresses("mac", "MacBook", None, &stale));
+        assert!(devices.add_addresses("mac", &["100.100.9.9:47820".into()]));
+        let saved = &devices.known["mac"].addresses;
+        assert_eq!(saved.len(), MAX_PEER_ADDRESSES);
+        assert!(saved.contains(&"100.100.9.9:47820".to_owned()));
+        assert!(!saved.contains(&"100.64.0.4:47820".to_owned()));
+
+        // Interleaving keeps the most recent working address first and tries
+        // Tailscale right after a dead LAN address instead of after all LAN IPs.
+        let ordered = order_dial_endpoints(vec![
+            "192.168.50.10:47820".parse().unwrap(),
+            "192.168.50.11:47820".parse().unwrap(),
+            "192.168.50.12:47820".parse().unwrap(),
+            "100.64.0.7:47820".parse().unwrap(),
+        ]);
+        assert_eq!(
+            ordered,
+            vec![
+                "192.168.50.10:47820".parse::<SocketAddr>().unwrap(),
+                "100.64.0.7:47820".parse().unwrap(),
+                "192.168.50.11:47820".parse().unwrap(),
+                "192.168.50.12:47820".parse().unwrap(),
+            ]
+        );
+        // When Tailscale was the last working address, it stays first.
+        let vpn_first = order_dial_endpoints(vec![
+            "100.64.0.7:47820".parse().unwrap(),
+            "192.168.50.10:47820".parse().unwrap(),
+        ]);
+        assert_eq!(
+            vpn_first[0],
+            "100.64.0.7:47820".parse::<SocketAddr>().unwrap()
+        );
+
+        assert!(is_virtual_interface_name("docker0"));
+        assert!(is_virtual_interface_name("vEthernet (WSL)"));
+        assert!(!is_virtual_interface_name("en0"));
+        assert!(!is_virtual_interface_name("utun4"));
     }
 }

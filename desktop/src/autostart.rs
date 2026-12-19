@@ -10,7 +10,7 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub const LABEL: &str = "com.coledeterman.copyblip";
 
 /// Starts this program at login, or stops doing so.
@@ -42,17 +42,53 @@ pub fn set_enabled_for(program: &Path, enabled: bool) -> Result<()> {
     }
     let home = std::env::var("HOME")?;
     std::fs::create_dir_all(PathBuf::from(&home).join("Library/Logs"))?;
-    let escape = |text: &str| {
-        text.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
+    let plist = agent_plist(&program.to_string_lossy(), &home);
+    std::fs::create_dir_all(path.parent().context("no LaunchAgents folder")?)?;
+    std::fs::write(path, plist)?;
+    Ok(())
+}
+
+/// Rewrites a login item made by an earlier version for this same program,
+/// so it names the app it belongs to. Without that, macOS can't tell whose
+/// Local Network permission applies, may never ask, and keeps Carryover off
+/// the network. launchd reads the change at the next login.
+#[cfg(target_os = "macos")]
+pub fn refresh() -> Result<()> {
+    let path = plist()?;
+    let Ok(current) = std::fs::read_to_string(&path) else {
+        return Ok(());
     };
-    let plist = format!(
+    let program = std::env::current_exe()?;
+    let home = std::env::var("HOME")?;
+    let wanted = agent_plist(&program.to_string_lossy(), &home);
+    // Leaves a login item for another copy of Carryover alone.
+    if current != wanted && current.contains(&escape(&program.to_string_lossy())) {
+        std::fs::write(path, wanted)?;
+        eprintln!("updated the login item so macOS knows it belongs to Carryover");
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The LaunchAgent. AssociatedBundleIdentifiers ties it to Carryover.app,
+/// which is how macOS finds the app's name and Local Network permission for
+/// a login item not installed with SMAppService (Apple TN3179).
+#[cfg(any(target_os = "macos", test))]
+fn agent_plist(program: &str, home: &str) -> String {
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>{LABEL}</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array><string>{BUNDLE_ID}</string></array>
   <key>ProgramArguments</key>
   <array><string>{}</string><string>run</string><string>--tray</string></array>
   <key>RunAtLoad</key><true/>
@@ -62,13 +98,14 @@ pub fn set_enabled_for(program: &Path, enabled: bool) -> Result<()> {
 </dict>
 </plist>
 "#,
-        escape(&program.to_string_lossy()),
-        escape(&home)
-    );
-    std::fs::create_dir_all(path.parent().context("no LaunchAgents folder")?)?;
-    std::fs::write(path, plist)?;
-    Ok(())
+        escape(program),
+        escape(home)
+    )
 }
+
+/// Carryover.app's CFBundleIdentifier, from scripts/package-mac.sh.
+#[cfg(any(target_os = "macos", test))]
+const BUNDLE_ID: &str = "com.coledeterman.carryover";
 
 #[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -189,5 +226,21 @@ mod linux_tests {
         let entry = desktop_entry(Path::new("/tmp/$a`b\"c\\d")).unwrap();
         assert!(entry.contains(r#"Exec="/tmp/\\$a\\`b\\"c\\\\d" run --tray"#));
         assert!(desktop_entry(Path::new("/tmp/bad\npath")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_item_names_the_app_and_escapes_paths() {
+        let plist = agent_plist("/Applications/A&B.app/Contents/MacOS/copyblip", "/Users/me");
+        assert!(plist.contains(
+            "<key>AssociatedBundleIdentifiers</key>\n  <array><string>com.coledeterman.carryover</string></array>"
+        ));
+        assert!(plist.contains("<string>/Applications/A&amp;B.app/Contents/MacOS/copyblip</string>"));
+        assert!(plist.contains("<string>com.coledeterman.copyblip</string>"));
+        assert!(plist.contains("/Users/me/Library/Logs/CopyBlip.log"));
     }
 }

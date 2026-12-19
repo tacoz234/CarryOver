@@ -437,7 +437,9 @@ fn main() -> Result<()> {
             if tray {
                 hub.dial_remembered();
             }
-            discovery::start(hub.clone(), &key, &config.device, port)?;
+            if let Err(error) = discovery::start(hub.clone(), &key, &config.device, port) {
+                eprintln!("mDNS discovery unavailable, using saved addresses only: {error:#}");
+            }
             hub.watch_clipboard();
             eprintln!("Carryover {} syncing on port {port}", update::VERSION);
             #[cfg(target_os = "linux")]

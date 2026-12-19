@@ -16,6 +16,9 @@
 #
 # Bump `version` in Cargo.toml first: copies only update to newer versions.
 # Needs the signing key (see src/update.rs) and MinGW: brew install mingw-w64
+# Also needs the Developer ID identity and notarytool profile that
+# scripts/package-mac.sh uses: installed Mac apps from 0.4.4 on update by
+# swapping in the whole app, and refuse one not signed with that Developer ID.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 key=${COPYBLIP_RELEASE_KEY:-"$HOME/.config/copyblip/release-signing-key"}
@@ -67,8 +70,19 @@ if [ -z "$stage_only" ]; then
   trap 'rm -rf "$stage"' EXIT
 fi
 mkdir -p "$stage"
-cp target/release/carryover "$stage/carryover-macos-$(uname -m | sed s/arm64/aarch64/)"
+mac=macos-$(uname -m | sed s/arm64/aarch64/)
+# Copies up to 0.4.3 replace only the program, and sign the app ad hoc.
+cp target/release/carryover "$stage/carryover-$mac"
 cp target/x86_64-pc-windows-gnu/release/carryover.exe "$stage/carryover-windows-x86_64.exe"
+# The signed, notarized app and disk image. Later copies replace the whole app.
+scripts/package-mac.sh "$stage"
+codesign --verify --deep --strict \
+  -R='anchor apple generic and certificate leaf[subject.OU] = "A6GZ8F6PF5"' "$stage/Carryover.app" ||
+  { echo "Carryover.app isn't signed with the Developer ID; installed apps would refuse it." >&2; exit 1; }
+xcrun stapler validate -q "$stage/Carryover.app" ||
+  { echo "Carryover.app isn't notarized." >&2; exit 1; }
+ditto -c -k --keepParent "$stage/Carryover.app" "$stage/carryover-$mac-app.zip"
+rm -rf "$stage/Carryover.app"
 target/release/carryover release-manifest --key "$key" --version "$version" --notes "$notes" "$stage"
 # The installers. carryover.exe alone won't start: it needs WebView2Loader.dll
 # beside it, which Carryover-Setup.exe brings. Installed copies already have
@@ -76,8 +90,6 @@ target/release/carryover release-manifest --key "$key" --version "$version" --no
 # manifest skips them. Copies up to 0.4.1 installed the program as copyblip,
 # and keep that name when they update from these files.
 scripts/package-windows.sh "$stage/Carryover-Setup.exe"
-scripts/package-mac.sh "$stage"
-rm -rf "$stage/Carryover.app"
 
 if [ -n "$stage_only" ]; then
   echo "Staged Carryover $version in $stage"

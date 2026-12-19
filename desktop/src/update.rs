@@ -173,7 +173,24 @@ fn check_at(feed: &str, key: &VerifyingKey) -> Result<Option<Release>> {
     let manifest = get(&format!("{feed}/{MANIFEST}"), MAX_MANIFEST)?;
     let signature = get(&format!("{feed}/{MANIFEST}.sig"), 1024)?;
     let manifest = verify(&manifest, &signature, key)?;
-    Ok(release_for(manifest, VERSION, platform()))
+    Ok(release_for(manifest, VERSION, &update_key()))
+}
+
+/// The manifest entry this copy installs. Installed Mac apps take the whole
+/// signed app, `<platform>-app`: its Developer ID signature also seals
+/// Info.plist, which changes every version, so a new executable alone can't
+/// keep it. Copies up to 0.4.3 take `<platform>` and re-sign ad hoc.
+fn update_key() -> String {
+    #[cfg(target_os = "macos")]
+    if executable()
+        .ok()
+        .as_deref()
+        .and_then(bundle_for_executable)
+        .is_some()
+    {
+        return format!("{}-app", platform());
+    }
+    platform().to_owned()
 }
 
 /// Downloads the release's program and checks it against the signed manifest.
@@ -226,8 +243,14 @@ fn executable() -> Result<PathBuf> {
 }
 
 /// Replaces the running program on disk. It keeps running until restarted.
+/// In a Mac app, `program` is the zipped, signed app that replaces it whole.
 pub fn install(program: &[u8]) -> Result<()> {
-    replace(&executable()?, program)
+    let path = executable()?;
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = bundle_for_executable(&path) {
+        return replace_bundle(bundle, program, Some(RELEASE_REQUIREMENT));
+    }
+    replace(&path, program)
 }
 
 #[cfg(unix)]
@@ -352,6 +375,112 @@ fn replace_bundle_executable(path: &Path, program: &[u8]) -> Result<()> {
         }
         Ok(())
     })()
+}
+
+/// Releases are signed with this team's Developer ID. Checked on top of the
+/// manifest signature, so an app built without it can't replace a signed one.
+#[cfg(target_os = "macos")]
+const RELEASE_REQUIREMENT: &str =
+    r#"anchor apple generic and certificate leaf[subject.OU] = "A6GZ8F6PF5""#;
+
+#[cfg(target_os = "macos")]
+fn bundle_identifier(bundle: &Path) -> Result<String> {
+    let output = std::process::Command::new("/usr/libexec/PlistBuddy")
+        .args(["-c", "Print :CFBundleIdentifier"])
+        .arg(bundle.join("Contents/Info.plist"))
+        .output()?;
+    ensure!(output.status.success(), "the app has no bundle identifier");
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn satisfies(bundle: &Path, requirement: &str) -> Result<bool> {
+    Ok(std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(format!("-R={requirement}"))
+        .arg(bundle)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?
+        .success())
+}
+
+/// Swaps two paths in one step, so the app is never missing.
+#[cfg(target_os = "macos")]
+fn swap(a: &Path, b: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn renamex_np(
+            from: *const std::ffi::c_char,
+            to: *const std::ffi::c_char,
+            flags: u32,
+        ) -> i32;
+    }
+    const RENAME_SWAP: u32 = 0x2;
+    let a = std::ffi::CString::new(a.as_os_str().as_bytes())?;
+    let b = std::ffi::CString::new(b.as_os_str().as_bytes())?;
+    if unsafe { renamex_np(a.as_ptr(), b.as_ptr(), RENAME_SWAP) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+/// Unpacks a zipped app beside the installed one, checks it, then swaps the
+/// two. The running program keeps its old executable until it restarts.
+#[cfg(target_os = "macos")]
+fn replace_bundle(bundle: &Path, archive: &[u8], requirement: Option<&str>) -> Result<()> {
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // Beside the app, so the swap stays on one volume.
+    let work = bundle
+        .parent()
+        .context("no app parent folder")?
+        .join(format!(
+            ".carryover-update-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+    std::fs::create_dir(&work).context("can't write to the folder Carryover is in")?;
+    let _cleanup = Cleanup(work.clone());
+    let zip = work.join("Carryover.zip");
+    std::fs::write(&zip, archive)?;
+    let unpacked = work.join("unpacked");
+    ensure!(
+        std::process::Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .arg(&zip)
+            .arg(&unpacked)
+            .status()?
+            .success(),
+        "couldn't unpack the update"
+    );
+    let staged = unpacked.join("Carryover.app");
+    ensure!(staged.is_dir(), "the update has no Carryover.app");
+    ensure!(
+        bundle_identifier(&staged)? == bundle_identifier(bundle)?,
+        "the update is a different app"
+    );
+    let executable = staged.join("Contents/MacOS/copyblip");
+    ensure!(executable.is_file(), "the update has no program");
+    ensure!(
+        valid_bundle_signature(&staged)?,
+        "the update's signature is invalid"
+    );
+    if let Some(requirement) = requirement {
+        ensure!(
+            satisfies(&staged, requirement)?,
+            "the update isn't signed by Carryover's developer"
+        );
+    }
+    swap(&staged, bundle).context("couldn't put the update in place")?;
+    if !valid_bundle_signature(bundle).unwrap_or(false) {
+        swap(&staged, bundle).context("couldn't restore the app after a bad update")?;
+        anyhow::bail!("updated app signature is invalid; restored the old app");
+    }
+    Ok(())
 }
 
 /// Repairs development bundles updated by an older executable-only updater.
@@ -687,6 +816,84 @@ mod tests {
         std::fs::remove_dir_all(bundle.parent().unwrap()).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    fn zipped(bundle: &Path) -> Vec<u8> {
+        let zip = bundle.with_extension("zip");
+        assert!(
+            std::process::Command::new("/usr/bin/ditto")
+                .args(["-c", "-k", "--keepParent"])
+                .arg(bundle)
+                .arg(&zip)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::read(zip).unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn updating_swaps_in_the_whole_signed_app() {
+        let installed = signed_test_bundle();
+        let release = signed_test_bundle();
+        std::fs::copy("/bin/echo", release.join("Contents/MacOS/copyblip")).unwrap();
+        std::fs::write(release.join("Contents/Resources/test.txt"), b"new resource").unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&release)
+                .status()
+                .unwrap()
+                .success()
+        );
+        replace_bundle(&installed, &zipped(&release), None).unwrap();
+        assert!(valid_bundle_signature(&installed).unwrap());
+        assert_eq!(
+            std::fs::read(installed.join("Contents/Resources/test.txt")).unwrap(),
+            b"new resource"
+        );
+        let output = std::process::Command::new(installed.join("Contents/MacOS/copyblip"))
+            .arg("updated")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "updated");
+        // Nothing is left beside the app.
+        let parent = installed.parent().unwrap();
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+        std::fs::remove_dir_all(parent).unwrap();
+        std::fs::remove_dir_all(release.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn apps_not_signed_by_the_developer_are_refused() {
+        let installed = signed_test_bundle();
+        let release = signed_test_bundle();
+        std::fs::copy("/bin/echo", release.join("Contents/MacOS/copyblip")).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&release)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let before = std::fs::read(installed.join("Contents/MacOS/copyblip")).unwrap();
+        // Signed ad hoc, not with the release Developer ID.
+        assert!(replace_bundle(&installed, &zipped(&release), Some(RELEASE_REQUIREMENT)).is_err());
+        // A broken seal is refused too.
+        std::fs::write(release.join("Contents/Resources/test.txt"), b"tampered").unwrap();
+        assert!(replace_bundle(&installed, &zipped(&release), None).is_err());
+        assert!(replace_bundle(&installed, b"not a zip", None).is_err());
+        assert_eq!(
+            std::fs::read(installed.join("Contents/MacOS/copyblip")).unwrap(),
+            before
+        );
+        assert!(valid_bundle_signature(&installed).unwrap());
+        std::fs::remove_dir_all(installed.parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(release.parent().unwrap()).unwrap();
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn failed_bundle_signing_keeps_the_working_app() {
@@ -726,6 +933,39 @@ mod tests {
         assert!(replace(&path, &std::fs::read("/bin/echo").unwrap()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         std::fs::remove_dir_all(bundle.parent().unwrap()).unwrap();
+    }
+
+    /// Installs a real release app over a copy of itself, with the release
+    /// requirement. After scripts/package-mac.sh with the Developer ID:
+    /// CARRYOVER_TEST_APP=target/Carryover.app cargo test real_release_app -- --ignored
+    #[test]
+    #[ignore = "requires a Developer ID signed Carryover.app"]
+    #[cfg(target_os = "macos")]
+    fn real_release_app_replaces_an_installed_one() {
+        let app = PathBuf::from(std::env::var("CARRYOVER_TEST_APP").unwrap());
+        let root = std::env::temp_dir().join(format!(
+            "carryover-real-update-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let installed = root.join("Carryover.app");
+        assert!(
+            std::process::Command::new("/usr/bin/ditto")
+                .arg(&app)
+                .arg(&installed)
+                .status()
+                .unwrap()
+                .success()
+        );
+        replace_bundle(&installed, &zipped(&app), Some(RELEASE_REQUIREMENT)).unwrap();
+        assert!(satisfies(&installed, RELEASE_REQUIREMENT).unwrap());
+        let output = std::process::Command::new(installed.join("Contents/MacOS/copyblip"))
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        std::fs::remove_dir_all(root).unwrap();
+        let _ = std::fs::remove_file(app.with_extension("zip"));
     }
 
     /// Run explicitly against a locally served, signed newer-version manifest:

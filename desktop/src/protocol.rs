@@ -71,6 +71,9 @@ pub enum Message {
         /// The TCP port this device listens on, if it accepts connections.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         port: Option<u16>,
+        /// Local or VPN `ip:port` endpoints where the sender accepts connections.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        addresses: Vec<String>,
         /// The devices the sender knows about. Older versions leave it out.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         devices: Vec<Presence>,
@@ -119,6 +122,10 @@ pub enum Message {
     /// The sender's devices changed, such as one connecting or leaving.
     Devices {
         devices: Vec<Presence>,
+    },
+    /// The sender's own local or VPN `ip:port` endpoints changed.
+    Endpoints {
+        addresses: Vec<String>,
     },
     Ping,
     /// A message type from a newer version, which is skipped rather than
@@ -403,6 +410,7 @@ mod tests {
             device: "0".repeat(36),
             name: "N".repeat(64),
             port: None,
+            addresses: Vec::new(),
             devices,
         };
         let mut frame = Vec::new();
@@ -593,6 +601,7 @@ mod tests {
             device: "a".into(),
             name: "Mac".into(),
             port: None,
+            addresses: Vec::new(),
             devices: vec![Presence {
                 device: "b".into(),
                 name: "PC".into(),
@@ -613,6 +622,7 @@ mod tests {
             device: "a".into(),
             name: "Mac".into(),
             port: Some(47820),
+            addresses: vec!["192.168.50.10:47820".into(), "100.64.0.7:47820".into()],
             devices: vec![Presence {
                 device: "b".into(),
                 name: "PC".into(),
@@ -624,6 +634,10 @@ mod tests {
         let encoded = serde_json::to_string(&with_endpoints).unwrap();
         assert!(encoded.contains(r#""port":47820"#), "{encoded}");
         assert!(
+            encoded.contains(r#""addresses":["192.168.50.10:47820","100.64.0.7:47820"]"#),
+            "{encoded}"
+        );
+        assert!(
             encoded.contains(r#""addresses":["192.168.50.44:47820"]"#),
             "{encoded}"
         );
@@ -631,6 +645,16 @@ mod tests {
             serde_json::from_str::<Message>(&encoded).unwrap(),
             with_endpoints
         );
+
+        let endpoints = Message::Endpoints {
+            addresses: vec!["100.64.0.7:47820".into()],
+        };
+        let encoded = serde_json::to_string(&endpoints).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"t":"endpoints","addresses":["100.64.0.7:47820"]}"#
+        );
+        assert_eq!(serde_json::from_str::<Message>(&encoded).unwrap(), endpoints);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # iPhone and iPad distribution
 
-The app is version **0.4.3 (7)**, bundle ID `com.coledeterman.CopyBlip`, team `A6GZ8F6PF5`. It's **free**, with **manual release after approval**.
+The app is version **0.4.4 (8)**, bundle ID `com.coledeterman.CopyBlip`, team `A6GZ8F6PF5`. It's **free**, with **manual release after approval**.
 
 ## Status
 
@@ -9,6 +9,8 @@ Version 0.4.0 (build 4) was approved and released in December 2026: https://apps
 Version 0.4.2 (build 5) adds the five new screenshots per device, credits a received clip to the device that copied it (issue #2), and lets invites reach computers over Tailscale (`100.64.0.0/10`). It ships with desktop 0.4.2, which adds who copied each clip to the protocol. Older apps and computers ignore it, so every mix of 0.4.0 to 0.4.2 still syncs.
 
 Version 0.4.3 (build 7) sends images as encrypted binary data, raising the image limit from 16 MB to 100 MB with computers on 0.4.3, and computers now confirm or reject each clip they receive. It ships with desktop 0.4.3; older apps and computers fall back to the 16 MB Base64 format. Build 6 was used on the unmerged `fix-stuck-iphone-sync` branch, so this release skips to 7.
+
+Version 0.4.4 (build 8) accompanies desktop 0.4.4, which improves Tailscale reconnection and failover, persists and exchanges peer local/VPN addresses, adds macOS Local Network permission checks, and fixes Linux tray/reconnection reliability.
 
 To ship a version:
 

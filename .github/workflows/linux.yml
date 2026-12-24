@@ -25,6 +25,14 @@ jobs:
       - name: Exercise native Wayland clipboard
         run: python3 scripts/test-linux-wayland.py target/debug/carryover
         working-directory: desktop
+      - name: Package Linux release artifacts
+        run: desktop/scripts/package-linux.sh "${RUNNER_TEMP}/linux-release"
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: carryover-linux-x86_64
+          path: ${{ runner.temp }}/linux-release/*
+          if-no-files-found: error
   windows-build:
     runs-on: ubuntu-24.04
     steps:

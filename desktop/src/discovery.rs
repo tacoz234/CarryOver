@@ -204,7 +204,14 @@ pub fn start(hub: Arc<Hub>, key: &GroupKey, device: &str, port: u16) -> Result<(
             match events.recv_timeout(POLL_INTERVAL) {
                 Ok(ServiceEvent::ServiceResolved(service)) => {
                     match targets.resolved(&service, &tag, &device) {
-                        Resolution::Dial(peer_id, shared) => hub.dial_device(peer_id, shared),
+                        Resolution::Dial(peer_id, shared) => {
+                            eprintln!(
+                                "found {} at {}",
+                                peer_id,
+                                shared.lock().unwrap().join(", ")
+                            );
+                            hub.dial_device(peer_id, shared)
+                        }
                         Resolution::AtCapacity if !reported_capacity => {
                             eprintln!("mDNS discovery reached its limit of {MAX_TARGETS} dialers");
                             reported_capacity = true;
@@ -212,7 +219,12 @@ pub fn start(hub: Arc<Hub>, key: &GroupKey, device: &str, port: u16) -> Result<(
                         _ => {}
                     }
                 }
-                Ok(ServiceEvent::ServiceRemoved(_, fullname)) => targets.removed(&fullname),
+                Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
+                    if targets.by_fullname.contains_key(&fullname.to_ascii_lowercase()) {
+                        eprintln!("lost {fullname}");
+                    }
+                    targets.removed(&fullname)
+                }
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -238,6 +250,7 @@ pub fn start(hub: Arc<Hub>, key: &GroupKey, device: &str, port: u16) -> Result<(
             let ips_changed = current_ips != last_ips;
             if ips_changed {
                 last_ips = current_ips;
+                hub.local_addresses_changed();
             }
             let isolated_refresh =
                 hub.peer_count() == 0 && last_refresh.elapsed() >= ISOLATED_REFRESH_INTERVAL;

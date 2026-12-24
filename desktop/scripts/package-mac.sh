@@ -54,6 +54,8 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Carryover finds your other computers and iPhone on this network to share the clipboard with them.</string>
+  <key>NSBonjourServices</key><array><string>_copyblip._tcp</string></array>
 </dict>
 </plist>
 EOF

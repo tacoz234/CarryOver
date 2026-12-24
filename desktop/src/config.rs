@@ -50,10 +50,15 @@ impl Config {
     /// A link that joins a device to this group. Scanned as a QR code by the
     /// iPhone's camera, or pasted into `carryover join`.
     pub fn invite_link(&self) -> String {
+        self.invite_link_for_port(DEFAULT_PORT)
+    }
+
+    pub fn invite_link_for_port(&self, port: u16) -> String {
+        let port = if port == 0 { DEFAULT_PORT } else { port };
         let own = if_addrs::get_if_addrs()
             .unwrap_or_default()
             .into_iter()
-            .map(|interface| std::net::SocketAddr::new(interface.ip(), DEFAULT_PORT).to_string());
+            .map(|interface| std::net::SocketAddr::new(interface.ip(), port).to_string());
         self.invite_link_from(own)
     }
 
@@ -248,6 +253,36 @@ pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
 #[cfg(not(unix))]
 pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(fs::write(path, contents)?)
+}
+
+/// Writes `contents` privately via a sibling temp file and replaces `path`,
+/// so an interrupted write never truncates an existing config or device book.
+pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("target path has no file name")?;
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        hex::encode(rand::random::<[u8; 4]>())
+    ));
+    write_private(&tmp, contents)?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp, path).map_err(|rename_err| {
+                let _ = fs::remove_file(&tmp);
+                rename_err.into()
+            })
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            Err(error.into())
+        }
+    }
 }
 
 pub fn default_dir() -> Result<PathBuf> {

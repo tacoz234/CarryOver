@@ -13,6 +13,8 @@ pub mod history;
 pub mod hub;
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub mod install;
+#[cfg(any(target_os = "macos", test))]
+pub mod netcheck;
 #[cfg(target_os = "linux")]
 pub mod linux_desktop;
 #[cfg(target_os = "linux")]

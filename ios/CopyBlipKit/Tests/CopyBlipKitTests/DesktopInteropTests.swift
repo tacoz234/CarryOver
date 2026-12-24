@@ -139,6 +139,15 @@ struct DesktopInteropTests {
         #expect(received?.id == sent.id)
     }
 
+    @Test func imageBeyondLegacyLimitIsReadableAfterAcknowledgement() async throws {
+        let client = setup.client(ports: [setup.ports[0]])
+        let png = Data(UUID().uuidString.utf8) + Data(repeating: 255, count: 16 * 1024 * 1024)
+        let (sent, _) = try await client.send(.image(png))
+        let (received, _, _) = try await client.latest()
+        #expect(received?.id == sent.id)
+        #expect(received?.content == .image(png))
+    }
+
     @Test func discoveryFindsTheAgents() async {
         let found = await Discovery.find(group: setup.key)
         #expect(found.count >= setup.ports.count)

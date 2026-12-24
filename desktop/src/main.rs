@@ -61,7 +61,12 @@ enum Command {
         /// Open the main window at start, with --tray
         #[arg(long, requires = "tray")]
         window: bool,
+        /// Append stderr logs to the config folder's copyblip.log (used by Linux autostart)
+        #[arg(long, hide = true)]
+        log: bool,
     },
+    /// Stop the running Carryover background agent
+    Quit,
     /// Read or set a clipboard, for testing
     Clip {
         /// New text. Prints the current text if omitted
@@ -90,7 +95,8 @@ enum Command {
         key: PathBuf,
     },
     /// For publishing: write a signed manifest.json for the programs in a
-    /// folder, named carryover-<platform>[.exe]
+    /// folder, named carryover-<platform>[.exe], and zipped Mac apps, named
+    /// carryover-<platform>-app.zip
     #[command(hide = true)]
     ReleaseManifest {
         #[arg(long)]
@@ -156,6 +162,30 @@ fn detach_console(log: &std::path::Path) -> Result<()> {
 #[cfg(not(windows))]
 fn detach_console(_log: &std::path::Path) -> Result<()> {
     bail!("--background is for Windows. On macOS, use scripts/install-mac-agent.sh")
+}
+
+#[cfg(target_os = "linux")]
+fn redirect_stderr_to_log(log: &std::path::Path) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        fn dup2(oldfd: i32, newfd: i32) -> i32;
+    }
+    if let Some(parent) = log.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)?;
+    let fd = file.as_raw_fd();
+    if fd == 2 {
+        // Stderr was closed, so `open` already landed on fd 2; keep it open.
+        std::mem::forget(file);
+    } else {
+        let rc = unsafe { dup2(fd, 2) };
+        anyhow::ensure!(rc >= 0, "couldn't redirect stderr to {}", log.display());
+    }
+    Ok(())
 }
 
 /// Draws a QR code with half-height blocks, two rows per line. Colors are set
@@ -348,6 +378,7 @@ fn main() -> Result<()> {
             tray,
             name,
             window,
+            log: log_to_file,
         } => {
             #[cfg(target_os = "linux")]
             if background {
@@ -363,6 +394,14 @@ fn main() -> Result<()> {
                 copyblip::install::spawn_linux_run(&std::env::current_exe()?, &dir, tray, &args)?;
                 return Ok(());
             }
+            #[cfg(target_os = "linux")]
+            if log_to_file {
+                if let Err(error) = redirect_stderr_to_log(&dir.join("copyblip.log")) {
+                    eprintln!("couldn't open log file: {error:#}");
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = log_to_file;
             if background {
                 detach_console(&dir.join("copyblip.log"))?;
             }
@@ -390,15 +429,24 @@ fn main() -> Result<()> {
                 hub.remember_devices(dir.join("devices.json"));
                 hub.keep_history(dir.join("history"));
             }
+            hub.serve(listener);
             if !config.pairing_addresses.is_empty() {
                 hub.dial(Arc::new(std::sync::Mutex::new(
                     config.pairing_addresses.clone(),
                 )));
             }
-            hub.serve(listener);
-            discovery::start(hub.clone(), &key, &config.device, port)?;
+            if tray {
+                hub.dial_remembered();
+            }
+            if let Err(error) = discovery::start(hub.clone(), &key, &config.device, port) {
+                eprintln!("mDNS discovery unavailable, using saved addresses only: {error:#}");
+            }
             hub.watch_clipboard();
             eprintln!("Carryover {} syncing on port {port}", update::VERSION);
+            #[cfg(target_os = "linux")]
+            if tray && let Ok(exe) = std::env::current_exe() {
+                let _ = copyblip::autostart::refresh_if_enabled_in(&exe, &dir);
+            }
             if tray {
                 #[cfg(target_os = "macos")]
                 let log = PathBuf::from(std::env::var_os("HOME").context("no home folder")?)
@@ -411,6 +459,24 @@ fn main() -> Result<()> {
             loop {
                 std::thread::park();
             }
+        }
+        Command::Quit => {
+            #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+            {
+                if copyblip::control::is_running(&dir) {
+                    copyblip::install::stop_running_in(&dir);
+                    if copyblip::control::is_running(&dir) {
+                        bail!("Carryover did not stop in time");
+                    }
+                    println!("Carryover stopped.");
+                } else if copyblip::control::send(&dir, copyblip::control::Command::Quit) {
+                    println!("Carryover stopped.");
+                } else {
+                    println!("Carryover isn't running.");
+                }
+            }
+            #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+            bail!("quit is not supported on this platform");
         }
         Command::Clip {
             text,
@@ -521,10 +587,11 @@ This PC stays in your group, so installing Carryover again picks up where it lef
             let mut files = std::collections::BTreeMap::new();
             for entry in std::fs::read_dir(&folder)? {
                 let name = entry?.file_name().to_string_lossy().into_owned();
-                let Some(platform) = name
-                    .strip_prefix("carryover-")
-                    .map(|rest| rest.trim_end_matches(".exe").to_owned())
-                else {
+                let Some(platform) = name.strip_prefix("carryover-").map(|rest| {
+                    rest.trim_end_matches(".exe")
+                        .trim_end_matches(".zip")
+                        .to_owned()
+                }) else {
                     continue;
                 };
                 let bytes = std::fs::read(folder.join(&name))?;

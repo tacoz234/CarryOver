@@ -73,7 +73,7 @@ pub fn install_from_in(source: &Path, dir: &Path) -> Result<PathBuf> {
     std::fs::write(
         applications.join("com.coledeterman.carryover.desktop"),
         format!(
-            "[Desktop Entry]\nType=Application\nName=Carryover\nComment=Shared clipboard across your devices\nExec={command} --config-dir {profile}\nIcon=carryover\nTerminal=false\nCategories=Utility;\nActions=Uninstall;\n\n[Desktop Action Uninstall]\nName=Uninstall Carryover\nExec={command} uninstall --config-dir {profile}\n"
+            "[Desktop Entry]\nType=Application\nName=Carryover\nComment=Shared clipboard across your devices\nExec={command} --config-dir {profile}\nIcon=carryover\nTerminal=false\nCategories=Utility;\nActions=Quit;Uninstall;\n\n[Desktop Action Quit]\nName=Quit Carryover\nExec={command} quit --config-dir {profile}\n\n[Desktop Action Uninstall]\nName=Uninstall Carryover\nExec={command} uninstall --config-dir {profile}\n"
         ),
     )?;
     // Backward compatibility with the first Linux archive.
@@ -137,7 +137,12 @@ mod tests {
                 data.join("applications/com.coledeterman.carryover.desktop"),
             )
             .unwrap();
-            assert!(desktop.contains("Actions=Uninstall;") && desktop.contains("%%"));
+            assert!(
+                desktop.contains("Actions=Quit;Uninstall;")
+                    && desktop.contains("[Desktop Action Quit]")
+                    && desktop.contains("quit --config-dir")
+                    && desktop.contains("%%")
+            );
             let dir = crate::config::default_dir().unwrap();
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("config.json"), "retained group").unwrap();

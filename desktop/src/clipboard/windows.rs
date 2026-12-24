@@ -2,18 +2,89 @@ use super::{Clipboard, Content, dib};
 use anyhow::{Context, Result, bail};
 use std::thread::sleep;
 use std::time::Duration;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, WAIT_FAILED};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_POSTMESSAGE, QS_SENDMESSAGE,
+    WM_CLIPBOARDUPDATE,
+};
 use windows::core::{PCWSTR, w};
 
 pub struct WindowsClipboard;
+
+#[derive(Debug)]
+pub struct InvalidImage;
+
+impl std::fmt::Display for InvalidImage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("unsupported or invalid clipboard image")
+    }
+}
+
+struct Listener(HWND);
+
+thread_local! {
+    static LISTENER: Option<Listener> = Listener::new().ok();
+}
+
+impl Listener {
+    fn new() -> windows::core::Result<Self> {
+        unsafe {
+            let window = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )?;
+            if let Err(error) = AddClipboardFormatListener(window) {
+                let _ = DestroyWindow(window);
+                return Err(error);
+            }
+            Ok(Self(window))
+        }
+    }
+
+    fn drain(&self) -> bool {
+        let mut message = MSG::default();
+        let mut changed = false;
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() } {
+            if message.hwnd == self.0 && message.message == WM_CLIPBOARDUPDATE {
+                changed = true;
+            } else {
+                unsafe {
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+        changed
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RemoveClipboardFormatListener(self.0);
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
 
 /// Holds the clipboard open. Other apps hold it briefly too, hence the retries.
 struct OpenGuard;
@@ -104,6 +175,31 @@ fn put(format: u32, data: &[u8]) -> Result<()> {
 }
 
 impl Clipboard for WindowsClipboard {
+    fn wait_for_change(&self, timeout: Duration) {
+        LISTENER.with(|listener| {
+            let Some(listener) = listener else {
+                return sleep(timeout);
+            };
+            if listener.drain() {
+                return;
+            }
+            let result = unsafe {
+                let reconciliation = timeout.saturating_mul(8).as_millis().min(2_000) as u32;
+                MsgWaitForMultipleObjectsEx(
+                    None,
+                    reconciliation,
+                    QS_POSTMESSAGE | QS_SENDMESSAGE,
+                    Default::default(),
+                )
+            };
+            if result == WAIT_FAILED {
+                sleep(timeout);
+            } else {
+                listener.drain();
+            }
+        });
+    }
+
     fn change_token(&self) -> u64 {
         unsafe { GetClipboardSequenceNumber() as u64 }
     }
@@ -128,8 +224,12 @@ impl Clipboard for WindowsClipboard {
             return Ok(Some(Content::Text(String::from_utf16_lossy(&units[..len]))));
         }
         if available(png) {
-            let _open = OpenGuard::acquire()?;
-            return Ok(Some(Content::Image(dib::trim_png(&bytes(png)?).to_vec())));
+            let mut raw = {
+                let _open = OpenGuard::acquire()?;
+                bytes(png)?
+            };
+            raw.truncate(dib::trim_png(&raw).len());
+            return Ok(Some(Content::Image(raw)));
         }
         if available(dib) {
             let raw = {
@@ -144,7 +244,7 @@ impl Clipboard for WindowsClipboard {
     fn write(&self, content: &Content) -> Result<()> {
         // Converted before opening, so the clipboard isn't held during the work.
         let bitmap = match content {
-            Content::Image(png) => Some(dib::png_to_dib(png)?),
+            Content::Image(png) => dib::optional_bitmap(png).context(InvalidImage)?,
             Content::Text(_) => None,
         };
         let _open = OpenGuard::acquire()?;
@@ -161,7 +261,10 @@ impl Clipboard for WindowsClipboard {
             Content::Image(png) => {
                 // Modern apps read PNG, which keeps transparency. Older ones read the bitmap.
                 put(format(w!("PNG")), png)?;
-                put(CF_DIB.0 as u32, &bitmap.unwrap())
+                if let Some(bitmap) = bitmap {
+                    put(CF_DIB.0 as u32, &bitmap)?;
+                }
+                Ok(())
             }
         }
     }

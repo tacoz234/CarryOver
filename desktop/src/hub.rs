@@ -9,11 +9,11 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,21 +25,38 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// More are dropped on accept, so strangers on the network can't tie up
 /// unbounded threads and memory.
 const MAX_PENDING_HANDSHAKES: usize = 32;
+/// How many of those one address may hold, so a single stalling host can't
+/// keep everyone else out.
+const MAX_PENDING_PER_ADDRESS: usize = 8;
+/// How often a rejected incoming connection is logged. Anyone on the network
+/// can cause one, and mustn't be able to fill the disk with log lines.
+const REJECTED_LOG_INTERVAL: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REMEMBERED_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECTED_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
+const REMEMBERED_SYNC_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_RETRY: Duration = Duration::from_secs(10);
+const REMEMBERED_MAX_RETRY: Duration = Duration::from_secs(60);
+const MAX_REMEMBERED_AGE_SECS: u64 = 30 * 24 * 3600;
 const SEEN_LIMIT: usize = 512;
 /// Matches the iPhone app's limit on device names.
 const MAX_ORIGIN_NAME: usize = 256;
 const MAX_FORGOTTEN: usize = 128;
+const MAX_PEER_ADDRESSES: usize = 8;
+const MAX_PRESENCE_ADDRESSES: usize = 4;
+const MAX_INCOMING_ADDRESSES: usize = 64;
+const MAX_PRESENCE_DEVICES: usize = 64;
+const MAX_REMEMBERED_DIALERS: usize = 32;
 
 type Hash = [u8; 32];
 
-fn too_large(content: &Content) -> bool {
+fn invalid_size(content: &Content) -> bool {
     match content {
-        Content::Text(text) => text.len() > MAX_TEXT,
-        Content::Image(png) => png.len() > MAX_IMAGE,
+        // Syncing an empty copy would only wipe the other clipboards.
+        Content::Text(text) => !(1..=MAX_TEXT).contains(&text.len()),
+        Content::Image(png) => !(1..=MAX_IMAGE).contains(&png.len()),
     }
 }
 
@@ -93,20 +110,243 @@ fn is_invite_link(text: &str) -> bool {
         })
 }
 
+fn is_phone_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("iphone") || lower.contains("ipad") || lower.contains("ipod")
+}
+
+fn is_shared_range_v4(ip: Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    first == 100 && second & 0xc0 == 64
+}
+
+/// Only LAN or mesh-VPN (Tailscale `100.64.0.0/10`) endpoints are remembered
+/// or shared across peers. Public and loopback addresses are rejected.
+fn rememberable_endpoint(addr: SocketAddr) -> Option<String> {
+    if addr.port() == 0 {
+        return None;
+    }
+    let allowed = match addr.ip() {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || is_shared_range_v4(ip),
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    };
+    allowed.then(|| addr.to_string())
+}
+
+fn parse_rememberable_endpoint(text: &str) -> Option<String> {
+    text.parse::<SocketAddr>()
+        .ok()
+        .and_then(rememberable_endpoint)
+}
+
+fn clipped_device_name(name: &str) -> String {
+    if name.len() <= MAX_ORIGIN_NAME {
+        return name.to_owned();
+    }
+    let mut end = 0;
+    for (idx, ch) in name.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > MAX_ORIGIN_NAME {
+            break;
+        }
+        end = next;
+    }
+    name[..end].to_owned()
+}
+
+fn endpoint_priority(addr: &SocketAddr) -> u8 {
+    match addr {
+        SocketAddr::V4(v4) if v4.ip().is_private() => 0,
+        SocketAddr::V4(v4) if is_shared_range_v4(*v4.ip()) => 1,
+        SocketAddr::V4(_) => 2,
+        SocketAddr::V6(_) => 3,
+    }
+}
+
+/// Derives a `<host>.local:<port>` fallback for a known desktop device name so
+/// we can reconnect via the OS mDNS resolver even if its in-process mDNS
+/// advertisement went silent. Every resolved IP is still strictly filtered by
+/// `rememberable_endpoint`.
+fn local_hostname_candidate(name: &str, port: u16) -> Option<String> {
+    if is_phone_name(name) || port == 0 {
+        return None;
+    }
+    let trimmed = name.trim();
+    let label = trimmed
+        .strip_suffix(".local")
+        .or_else(|| trimmed.strip_suffix(".LOCAL"))
+        .unwrap_or(trimmed);
+    if label.is_empty()
+        || label.len() > 63
+        || label.starts_with('-')
+        || label.ends_with('-')
+        || !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    Some(format!("{label}.local:{port}"))
+}
+
+fn is_vpn_endpoint(text: &str) -> bool {
+    matches!(
+        text.parse::<SocketAddr>(),
+        Ok(SocketAddr::V4(v4)) if is_shared_range_v4(*v4.ip())
+    )
+}
+
+/// Keeps up to `limit` unique rememberable endpoints in their existing order,
+/// reserving slots for mesh-VPN (`100.64.0.0/10`) endpoints so LAN or virtual
+/// adapters never crowd out Tailscale addresses.
+fn select_endpoints(addresses: &[String], limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut valid = Vec::new();
+    for entry in addresses.iter().take(MAX_INCOMING_ADDRESSES) {
+        if let Some(clean) = parse_rememberable_endpoint(entry)
+            && seen.insert(clean.clone())
+        {
+            valid.push(clean);
+        }
+    }
+    if valid.len() <= limit {
+        return valid;
+    }
+    let non_vpn_count = valid.iter().filter(|addr| !is_vpn_endpoint(addr)).count();
+    let vpn_count = valid.len() - non_vpn_count;
+    let vpn_quota = vpn_count.min(limit.saturating_sub(non_vpn_count).max(limit / 2));
+    let non_vpn_quota = limit.saturating_sub(vpn_quota);
+    let mut vpn_taken = 0;
+    let mut non_vpn_taken = 0;
+    let mut chosen = Vec::with_capacity(limit);
+    for addr in valid {
+        if is_vpn_endpoint(&addr) {
+            if vpn_taken < vpn_quota {
+                vpn_taken += 1;
+                chosen.push(addr);
+            }
+        } else if non_vpn_taken < non_vpn_quota {
+            non_vpn_taken += 1;
+            chosen.push(addr);
+        }
+    }
+    chosen
+}
+
+/// Skips well-known virtual bridge/VM interfaces when advertising our own LAN
+/// addresses (e.g. Docker `172.17.0.1` or Hyper-V vEthernet), while never
+/// filtering Tailscale/mesh-VPN (`100.64.0.0/10`) interfaces such as `utun`.
+fn is_virtual_interface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "vmnet",
+        "vboxnet",
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "bridge",
+        "awdl",
+        "llw",
+        "anpi",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix) || lower.contains("vethernet"))
+}
+
+/// Selects this device's own dialable IPv4 LAN and mesh-VPN (`100.64.0.0/10`)
+/// endpoints for the IPv4 listener on `port`.
+fn select_own_endpoints(ips: impl IntoIterator<Item = IpAddr>, port: u16) -> Vec<String> {
+    if port == 0 {
+        return Vec::new();
+    }
+    let mut endpoints: Vec<SocketAddr> = ips
+        .into_iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) if v4.is_private() || is_shared_range_v4(v4) => {
+                Some(SocketAddr::from((v4, port)))
+            }
+            _ => None,
+        })
+        .collect();
+    endpoints.sort_by(|a, b| {
+        endpoint_priority(a)
+            .cmp(&endpoint_priority(b))
+            .then_with(|| a.to_string().cmp(&b.to_string()))
+    });
+    endpoints.dedup();
+    let raw: Vec<String> = endpoints.into_iter().map(|addr| addr.to_string()).collect();
+    select_endpoints(&raw, MAX_PEER_ADDRESSES)
+}
+
+/// Orders remembered numeric endpoints so the first (most recently verified)
+/// address stays first, and remaining LAN and mesh-VPN (`100.64/10`) addresses
+/// are interleaved so Tailscale is never stuck behind multiple dead LAN IPs.
+fn order_dial_endpoints(endpoints: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    if endpoints.len() <= 1 {
+        return endpoints;
+    }
+    let mut iter = endpoints.into_iter();
+    let first = iter.next().unwrap();
+    let mut rest: Vec<SocketAddr> = iter.collect();
+    rest.sort_by_key(endpoint_priority);
+    let mut vpn = VecDeque::new();
+    let mut other = VecDeque::new();
+    for addr in rest {
+        if matches!(addr, SocketAddr::V4(v4) if is_shared_range_v4(*v4.ip())) {
+            vpn.push_back(addr);
+        } else {
+            other.push_back(addr);
+        }
+    }
+    let mut ordered = Vec::with_capacity(1 + vpn.len() + other.len());
+    ordered.push(first);
+    // Start alternating with the opposite class from `first` so a dead LAN
+    // address falls over to Tailscale immediately on the second attempt.
+    let mut next_vpn = !matches!(first, SocketAddr::V4(v4) if is_shared_range_v4(*v4.ip()));
+    while !vpn.is_empty() || !other.is_empty() {
+        let pick = if next_vpn {
+            vpn.pop_front().or_else(|| other.pop_front())
+        } else {
+            other.pop_front().or_else(|| vpn.pop_front())
+        };
+        if let Some(addr) = pick {
+            ordered.push(addr);
+        }
+        next_vpn = !next_vpn;
+    }
+    ordered
+}
+
+fn push_address(addresses: &mut Vec<String>, address: String, prefer_front: bool) -> bool {
+    let before = addresses.clone();
+    if prefer_front {
+        addresses.retain(|known| known != &address);
+        addresses.insert(0, address);
+    } else if !addresses.contains(&address) {
+        addresses.push(address);
+    }
+    *addresses = select_endpoints(addresses, MAX_PEER_ADDRESSES);
+    *addresses != before
+}
+
 #[derive(Default)]
 struct State {
     seen: HashSet<String>,
     seen_order: VecDeque<String>,
     /// The clipboard contents we last sent or applied, so applying a clip
     /// doesn't look like a new copy to the watcher.
-    last_hash: Option<Hash>,
-    /// A received clip that couldn't be written to the clipboard. It stays
-    /// `last_hash`, so whatever part of it did land isn't sent back out as a
-    /// new copy, but receiving it again writes it again.
-    unwritten: Option<Hash>,
+    clipboard_version: Option<(u64, Hash)>,
     /// Answers `Latest` requests.
-    last_clip: Option<Message>,
+    last_clip: Option<Arc<Message>>,
     peers: HashMap<u64, Peer>,
+    live_sockets: HashMap<u64, (IpAddr, TcpStream)>,
     last_activity: Option<Activity>,
     next_connection: u64,
 }
@@ -126,21 +366,68 @@ impl State {
         true
     }
 
-    fn broadcast(&self, message: &Message, except: Option<u64>) {
+    fn broadcast(&self, message: &Arc<Message>, except: Option<u64>) -> bool {
+        let mut queued = true;
         for (connection, peer) in &self.peers {
             if Some(*connection) != except {
-                let _ = peer.sender.send(message.clone());
+                queued &= peer.enqueue(message.clone());
             }
         }
+        queued
     }
 }
 
 struct Peer {
     device: String,
     name: String,
-    sender: Sender<Message>,
+    sender: SyncSender<Queued>,
+    binary: bool,
+    pending: Arc<AtomicUsize>,
     /// The devices this peer last said it knows about.
     reported: Vec<Presence>,
+}
+
+struct Queued {
+    message: Arc<Message>,
+    pending: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+impl Peer {
+    fn enqueue(&self, message: Arc<Message>) -> bool {
+        let bytes = match message.as_ref() {
+            Message::Image { png, .. }
+                if !self.binary && png.len() > crate::protocol::LEGACY_IMAGE =>
+            {
+                return false;
+            }
+            Message::Image { png, .. } => png.len(),
+            Message::Clip { text, .. } => text.len(),
+            _ => 0,
+        };
+        let pending = self.pending.clone();
+        if pending
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used + bytes <= 128 * 1024 * 1024).then_some(used + bytes)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.sender
+            .try_send(Queued {
+                message,
+                pending,
+                bytes,
+            })
+            .is_ok()
+    }
 }
 
 /// The last clip sent or received, for the tray menu.
@@ -182,6 +469,9 @@ struct Known {
     /// outgoing presence stay capped to `now`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reported_last_seen: Option<u64>,
+    /// Local or VPN `ip:port` endpoints where this device was reached.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    addresses: Vec<String>,
 }
 
 #[derive(Default)]
@@ -215,26 +505,92 @@ fn trim_forgotten(forgotten: &mut BTreeMap<String, u64>) {
 
 impl Devices {
     fn saw(&mut self, device: &str, name: &str) {
+        self.saw_with_address(device, name, None, false);
+    }
+
+    fn saw_with_address(
+        &mut self,
+        device: &str,
+        name: &str,
+        address: Option<String>,
+        prefer_front: bool,
+    ) -> bool {
+        self.saw_with_addresses(device, name, address.map(|a| (a, prefer_front)), &[])
+    }
+
+    fn saw_with_addresses(
+        &mut self,
+        device: &str,
+        name: &str,
+        observed: Option<(String, bool)>,
+        advertised: &[String],
+    ) -> bool {
+        if !crate::config::is_valid_device_id(device) {
+            return false;
+        }
+        let name = clipped_device_name(name);
         let cleared = self.forgotten.remove(device).is_some();
+        let existing = self
+            .known
+            .get(device)
+            .map(|known| known.addresses.clone())
+            .unwrap_or_default();
+        let mut combined = Vec::new();
+        let mut fallback_observed = None;
+        if let Some((addr, prefer_front)) = observed
+            && let Some(clean) = parse_rememberable_endpoint(&addr)
+        {
+            if prefer_front {
+                combined.push(clean);
+            } else {
+                fallback_observed = Some(clean);
+            }
+        }
+        // Fresh self-advertised endpoints take priority over stale cached ones
+        // while keeping a verified observed socket address at the front.
+        combined.extend(select_endpoints(advertised, MAX_PEER_ADDRESSES));
+        combined.extend(existing.iter().cloned());
+        if let Some(clean) = fallback_observed {
+            combined.push(clean);
+        }
+        let addresses = select_endpoints(&combined, MAX_PEER_ADDRESSES);
+        let addr_changed = addresses != existing;
+        let is_new = !self.known.contains_key(device);
         self.known.insert(
             device.to_owned(),
             Known {
-                name: name.to_owned(),
+                name,
                 last_seen: unix_now(),
                 reported_last_seen: None,
+                addresses,
             },
         );
         self.save();
         if cleared {
             self.save_forgotten();
         }
+        is_new || addr_changed || cleared
+    }
+
+    fn add_addresses(&mut self, device: &str, advertised: &[String]) -> bool {
+        let Some(known) = self.known.get_mut(device) else {
+            return false;
+        };
+        let mut combined = select_endpoints(advertised, MAX_PEER_ADDRESSES);
+        combined.extend(known.addresses.iter().cloned());
+        let updated = select_endpoints(&combined, MAX_PEER_ADDRESSES);
+        if updated == known.addresses {
+            return false;
+        }
+        known.addresses = updated;
+        self.save();
+        true
     }
 
     fn forget(&mut self, device: &str) {
-        let previous = self
-            .known
-            .remove(device)
-            .map_or(0, |known| known.last_seen.max(known.reported_last_seen.unwrap_or(0)));
+        let previous = self.known.remove(device).map_or(0, |known| {
+            known.last_seen.max(known.reported_last_seen.unwrap_or(0))
+        });
         // Direct connections and `connected: true` reports clear this
         // tombstone unconditionally, so storing the highest raw reported
         // timestamp prevents replays under any forward clock skew without
@@ -249,11 +605,19 @@ impl Devices {
     /// Learns about devices from a peer's report. Doesn't overwrite what
     /// this device saw itself with older news, caps stored timestamps to `now`,
     /// and ignores stale offline reports for devices the user forgot.
-    fn merge(&mut self, reports: &[Presence], own: &str) {
+    /// Returns true if a device or dialable address was added.
+    fn merge(&mut self, reports: &[Presence], own: &str) -> bool {
         let now = unix_now();
         let mut changed = false;
         let mut forgotten_changed = false;
-        for report in reports.iter().filter(|report| report.device != own) {
+        let mut targets_changed = false;
+        for report in reports
+            .iter()
+            .filter(|report| {
+                report.device != own && crate::config::is_valid_device_id(&report.device)
+            })
+            .take(MAX_PRESENCE_DEVICES)
+        {
             if let Some(&forgotten_at) = self.forgotten.get(&report.device) {
                 if !report.connected && report.last_seen <= forgotten_at {
                     continue;
@@ -261,6 +625,7 @@ impl Devices {
                 self.forgotten.remove(&report.device);
                 forgotten_changed = true;
             }
+            let report_name = clipped_device_name(&report.name);
             let clamped = if report.connected {
                 now
             } else {
@@ -268,20 +633,31 @@ impl Devices {
             };
             let known = self.known.entry(report.device.clone()).or_insert_with(|| {
                 changed = true;
+                targets_changed = true;
                 Known {
-                    name: report.name.clone(),
+                    name: report_name.clone(),
                     last_seen: 0,
                     reported_last_seen: None,
+                    addresses: Vec::new(),
                 }
             });
             if clamped > known.last_seen {
                 known.last_seen = clamped;
-                known.name = report.name.clone();
+                if known.name != report_name {
+                    known.name = report_name;
+                    targets_changed = true;
+                }
                 changed = true;
             }
             if !report.connected && report.last_seen > known.reported_last_seen.unwrap_or(0) {
                 known.reported_last_seen = Some(report.last_seen);
                 changed = true;
+            }
+            for address in select_endpoints(&report.addresses, MAX_PRESENCE_ADDRESSES) {
+                if push_address(&mut known.addresses, address, false) {
+                    changed = true;
+                    targets_changed = true;
+                }
             }
         }
         if changed {
@@ -290,13 +666,14 @@ impl Devices {
         if forgotten_changed {
             self.save_forgotten();
         }
+        targets_changed
     }
 
     fn save(&self) {
         if let Some(path) = &self.path {
             let result = serde_json::to_vec_pretty(&self.known)
                 .map_err(anyhow::Error::from)
-                .and_then(|json| crate::config::write_private(path, &json));
+                .and_then(|json| crate::config::write_private_atomic(path, &json));
             if let Err(error) = result {
                 eprintln!("couldn't save the device list: {error:#}");
             }
@@ -315,7 +692,7 @@ impl Devices {
             } else {
                 serde_json::to_vec_pretty(&self.forgotten)
                     .map_err(anyhow::Error::from)
-                    .and_then(|json| crate::config::write_private(&path, &json))
+                    .and_then(|json| crate::config::write_private_atomic(&path, &json))
             };
             if let Err(error) = result {
                 eprintln!("couldn't save forgotten devices: {error:#}");
@@ -335,29 +712,54 @@ pub struct Hub {
     device: String,
     name: String,
     clipboard: Arc<dyn Clipboard>,
+    applying: Mutex<()>,
     state: Mutex<State>,
     paused: AtomicBool,
+    listen_port: AtomicU16,
+    last_own_addresses: Mutex<Vec<String>>,
     devices: Mutex<Devices>,
+    peers_wakeup: (Mutex<u64>, Condvar),
     pub history: Mutex<History>,
-    pending: Arc<AtomicUsize>,
+    pending: Arc<Mutex<HashMap<IpAddr, usize>>>,
     max_pending: usize,
 }
 
 /// A place among the incoming connections still handshaking, given back
 /// when dropped.
-struct PendingSlot(Arc<AtomicUsize>);
+struct PendingSlot {
+    pending: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    address: IpAddr,
+}
 
 impl PendingSlot {
-    fn acquire(pending: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
-        let slot = Self(pending.clone());
-        // Over the limit, dropping the slot takes the count back down.
-        (pending.fetch_add(1, Ordering::AcqRel) < max).then_some(slot)
+    fn acquire(
+        pending: &Arc<Mutex<HashMap<IpAddr, usize>>>,
+        address: IpAddr,
+        max: usize,
+    ) -> Option<Self> {
+        let address = address.to_canonical();
+        let mut counts = pending.lock().unwrap();
+        let held = counts.get(&address).copied().unwrap_or(0);
+        if held >= MAX_PENDING_PER_ADDRESS || counts.values().sum::<usize>() >= max {
+            return None;
+        }
+        counts.insert(address, held + 1);
+        Some(Self {
+            pending: pending.clone(),
+            address,
+        })
     }
 }
 
 impl Drop for PendingSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let mut counts = self.pending.lock().unwrap();
+        if let Some(held) = counts.get_mut(&self.address) {
+            *held -= 1;
+            if *held == 0 {
+                counts.remove(&self.address);
+            }
+        }
     }
 }
 
@@ -413,11 +815,15 @@ impl Hub {
             device,
             name,
             clipboard,
+            applying: Mutex::new(()),
             state: Mutex::new(State::default()),
             paused: AtomicBool::new(false),
+            listen_port: AtomicU16::new(0),
+            last_own_addresses: Mutex::new(Vec::new()),
             devices: Mutex::new(Devices::default()),
+            peers_wakeup: (Mutex::new(0), Condvar::new()),
             history: Mutex::new(History::default()),
-            pending: Arc::new(AtomicUsize::new(0)),
+            pending: Arc::default(),
             max_pending: MAX_PENDING_HANDSHAKES,
         })
     }
@@ -436,12 +842,29 @@ impl Hub {
         self.paused.load(Ordering::Relaxed)
     }
 
+    pub fn listen_port(&self) -> u16 {
+        self.listen_port.load(Ordering::Relaxed)
+    }
+
+    fn notify_peers_changed(&self) {
+        let (lock, condvar) = &self.peers_wakeup;
+        let mut generation = lock.lock().unwrap();
+        *generation = generation.wrapping_add(1);
+        condvar.notify_all();
+    }
+
     /// Loads and keeps saving the list of devices seen, at `path`.
     pub fn remember_devices(&self, path: PathBuf) {
-        let known = std::fs::read(&path)
+        let mut known: BTreeMap<String, Known> = std::fs::read(&path)
             .ok()
             .and_then(|json| serde_json::from_slice(&json).ok())
             .unwrap_or_default();
+        for device in known.values_mut() {
+            device
+                .addresses
+                .retain(|entry| parse_rememberable_endpoint(entry).is_some());
+            device.addresses.truncate(MAX_PEER_ADDRESSES);
+        }
         let mut forgotten: BTreeMap<String, u64> = std::fs::read(forgotten_path(&path))
             .ok()
             .and_then(|json| serde_json::from_slice(&json).ok())
@@ -452,15 +875,18 @@ impl Hub {
             forgotten,
             path: Some(path),
         };
+        self.notify_peers_changed();
     }
 
     /// Stops syncing and drops the devices and history it knew, without
     /// saving anything more to disk.
     pub fn leave(&self) {
         self.set_paused(true);
+        let _guard = self.applying.lock().unwrap();
+        self.state.lock().unwrap().last_clip = None;
         *self.devices.lock().unwrap() = Devices::default();
         *self.history.lock().unwrap() = History::default();
-        self.state.lock().unwrap().last_clip = None;
+        self.notify_peers_changed();
     }
 
     /// Loads and keeps saving the clip history in `dir`.
@@ -471,25 +897,41 @@ impl Hub {
     /// Puts a clip from the history back on the clipboard. It isn't sent
     /// again, since the other devices had it already.
     pub fn copy_again(&self, id: &str) -> Result<()> {
+        let _guard = self.applying.lock().unwrap();
         let content = self.history.lock().unwrap().content(id)?;
-        // Marked as already shared, so the watcher doesn't send it.
-        let digest = content.digest();
-        self.state.lock().unwrap().last_hash = Some(digest);
-        let result = self.clipboard.write(&content);
-        // Receiving it again still writes it if this didn't.
-        let mut state = self.state.lock().unwrap();
-        if state.last_hash == Some(digest) {
-            state.unwritten = result.is_err().then_some(digest);
+        self.apply(&content)?;
+        let version = (self.clipboard.change_token(), content.digest());
+        self.state.lock().unwrap().clipboard_version = Some(version);
+        Ok(())
+    }
+
+    fn apply(&self, content: &Content) -> Result<()> {
+        let token = self.clipboard.change_token();
+        for delay in [40, 100, 200] {
+            match self.clipboard.write(content) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    #[cfg(windows)]
+                    if error.is::<crate::clipboard::windows::InvalidImage>() {
+                        return Err(error);
+                    }
+                    thread::sleep(Duration::from_millis(delay));
+                    if self.clipboard.change_token() != token {
+                        return Err(error);
+                    }
+                }
+            }
         }
-        result
+        self.clipboard.write(content)
     }
 
     /// Removes one clip from the history, and drops it from `last_clip` if it
     /// was the latest so peers can't fetch a deleted clip.
     pub fn forget_clip(&self, id: &str) {
+        let _guard = self.applying.lock().unwrap();
         self.history.lock().unwrap().remove(id);
         let mut state = self.state.lock().unwrap();
-        if state.last_clip.as_ref().and_then(clip_id) == Some(id) {
+        if state.last_clip.as_deref().and_then(clip_id) == Some(id) {
             state.last_clip = None;
         }
     }
@@ -497,6 +939,7 @@ impl Hub {
     /// Clears the clip history and drops `last_clip` so peers can't fetch
     /// anything the user cleared.
     pub fn clear_history(&self) {
+        let _guard = self.applying.lock().unwrap();
         self.history.lock().unwrap().clear();
         self.state.lock().unwrap().last_clip = None;
     }
@@ -505,6 +948,7 @@ impl Hub {
     /// and reappears if it connects again.
     pub fn forget(&self, device: &str) {
         self.devices.lock().unwrap().forget(device);
+        self.notify_peers_changed();
         self.announce(None);
     }
 
@@ -515,18 +959,76 @@ impl Hub {
             .values()
             .map(|peer| peer.device.as_str())
             .collect();
-        self.devices
+        let mut entries: Vec<Presence> = self
+            .devices
             .lock()
             .unwrap()
             .known
             .iter()
+            .filter(|(id, _)| crate::config::is_valid_device_id(id))
             .map(|(id, known)| Presence {
                 device: id.clone(),
-                name: known.name.clone(),
+                name: clipped_device_name(&known.name),
                 connected: live.contains(id.as_str()),
                 last_seen: known.last_seen,
+                addresses: select_endpoints(&known.addresses, MAX_PRESENCE_ADDRESSES),
             })
-            .collect()
+            .collect();
+        entries.sort_by_key(|entry| std::cmp::Reverse((entry.connected, entry.last_seen)));
+        entries.truncate(MAX_PRESENCE_DEVICES);
+        entries
+    }
+
+    /// Returns this device's own dialable local and VPN `ip:port` endpoints.
+    fn own_addresses(&self) -> Vec<String> {
+        let port = self.listen_port.load(Ordering::Relaxed);
+        let ips = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|iface| match iface.ip() {
+                IpAddr::V4(v4) if is_shared_range_v4(v4) => true,
+                _ => !is_virtual_interface_name(&iface.name),
+            })
+            .map(|iface| iface.ip());
+        select_own_endpoints(ips, port)
+    }
+
+    /// Drops sockets bound to disappeared local interfaces, broadcasts updated
+    /// own IPv4 endpoints when they actually changed, and wakes backed-off
+    /// dialers without churning on unrelated IPv6 address rotations.
+    pub fn local_addresses_changed(&self) {
+        let current_ips: HashSet<IpAddr> = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|iface| iface.ip())
+            .collect();
+        let mut dropped_dead = false;
+        {
+            let state = self.state.lock().unwrap();
+            for (local_ip, socket) in state.live_sockets.values() {
+                if !local_ip.is_loopback() && !current_ips.contains(local_ip) {
+                    let _ = socket.shutdown(Shutdown::Both);
+                    dropped_dead = true;
+                }
+            }
+        }
+        let addresses = self.own_addresses();
+        let own_changed = {
+            let mut last = self.last_own_addresses.lock().unwrap();
+            if *last == addresses {
+                false
+            } else {
+                *last = addresses.clone();
+                true
+            }
+        };
+        if own_changed && !addresses.is_empty() {
+            let state = self.state.lock().unwrap();
+            state.broadcast(&Arc::new(Message::Endpoints { addresses }), None);
+        }
+        if own_changed || dropped_dead {
+            self.notify_peers_changed();
+        }
     }
 
     /// Tells peers what changed, after a connection starts or ends.
@@ -535,14 +1037,20 @@ impl Hub {
         let message = Message::Devices {
             devices: self.presence(&state),
         };
-        state.broadcast(&message, except);
+        state.broadcast(&Arc::new(message), except);
     }
 
     fn reported(&self, connection: u64, devices: Vec<Presence>) {
-        let mut state = self.state.lock().unwrap();
-        self.devices.lock().unwrap().merge(&devices, &self.device);
-        if let Some(peer) = state.peers.get_mut(&connection) {
-            peer.reported = devices;
+        let targets_changed = {
+            let mut state = self.state.lock().unwrap();
+            let changed = self.devices.lock().unwrap().merge(&devices, &self.device);
+            if let Some(peer) = state.peers.get_mut(&connection) {
+                peer.reported = devices;
+            }
+            changed
+        };
+        if targets_changed {
+            self.notify_peers_changed();
         }
     }
 
@@ -612,82 +1120,148 @@ impl Hub {
     /// overwrite clipboards on other devices with stale content.
     pub fn watch_clipboard(self: &Arc<Self>) {
         let hub = self.clone();
+        let mut token = hub.clipboard.change_token();
         thread::spawn(move || {
-            let mut token = hub.clipboard.change_token();
             loop {
-                thread::sleep(POLL_INTERVAL);
+                hub.clipboard.wait_for_change(POLL_INTERVAL);
+                let _guard = hub.applying.lock().unwrap();
                 let current = hub.clipboard.change_token();
-                if current != token {
-                    token = current;
-                    hub.local_change();
+                if current == token {
+                    continue;
+                }
+                token = current;
+                if hub
+                    .state
+                    .lock()
+                    .unwrap()
+                    .clipboard_version
+                    .is_some_and(|(version, _)| version == current)
+                {
+                    continue;
+                }
+                if hub.paused.load(Ordering::Relaxed) {
+                    continue;
+                }
+                for delay in [0, 40, 100, 200] {
+                    if delay != 0 {
+                        thread::sleep(Duration::from_millis(delay));
+                    }
+                    if hub.clipboard.change_token() != current {
+                        break;
+                    }
+                    match hub.clipboard.read() {
+                        Ok(Some(content)) => {
+                            if hub.clipboard.change_token() == current {
+                                hub.local_change(current, content);
+                            }
+                            break;
+                        }
+                        Ok(None) => break,
+                        Err(error) if delay == 200 => {
+                            hub.problem(format!("Clipboard read failed: {error}"))
+                        }
+                        Err(_) => continue,
+                    }
                 }
             }
         });
     }
 
-    fn local_change(&self) {
+    fn problem(&self, description: String) {
+        let _ = writeln!(std::io::stderr(), "{description}");
+        self.state.lock().unwrap().last_activity = Some(Activity {
+            description,
+            at: Instant::now(),
+        });
+    }
+
+    fn local_change(&self, token: u64, content: Content) {
         if self.paused.load(Ordering::Relaxed) {
             return;
         }
-        let content = match self.clipboard.read() {
-            Ok(Some(content)) => content,
-            Ok(None) => return,
-            Err(error) => {
-                eprintln!("could not read clipboard: {error:#}");
-                return;
-            }
-        };
-        if too_large(&content) {
-            eprintln!(
-                "skipped {}, which is over the size limit",
-                content.describe()
-            );
+        if matches!(&content, Content::Text(text) if text.is_empty()) {
+            // Some apps clear the clipboard this way. It's not a problem to report.
+            return;
+        }
+        if invalid_size(&content) {
+            self.problem("Copy is empty or exceeds the size limit".into());
             return;
         }
         let digest = content.digest();
         let mut state = self.state.lock().unwrap();
-        if state.last_hash == Some(digest) {
+        if state.clipboard_version == Some((token, digest)) {
             return;
         }
-        state.last_hash = Some(digest);
-        state.unwritten = None;
+        if self.clipboard.delayed_ownership()
+            && state
+                .clipboard_version
+                .is_some_and(|(_, previous)| previous == digest)
+        {
+            state.clipboard_version = Some((token, digest));
+            return;
+        }
+        state.clipboard_version = Some((token, digest));
         if matches!(&content, Content::Text(text) if is_invite_link(text)) {
             return;
         }
         let id = hex::encode(rand::random::<[u8; 16]>());
         state.mark_seen(&id);
-        eprintln!(
-            "sending {} to {} connection(s)",
-            content.describe(),
-            state.peers.len()
-        );
-        state.last_activity = Some(Activity {
-            description: format!("Sent {}", content.kind()),
-            at: Instant::now(),
-        });
         let origin = Origin {
             device: self.device.clone(),
             name: self.name.clone(),
         };
-        let message = to_message(id.clone(), content.clone(), Some(origin));
-        state.broadcast(&message, None);
-        state.last_clip = Some(message);
         drop(state);
+        let kind = content.kind();
+        let summary = content.describe();
         self.history
             .lock()
             .unwrap()
             .add(Direction::Sent, None, &id, &content);
+        let message = Arc::new(to_message(id, content, Some(origin)));
+        let mut state = self.state.lock().unwrap();
+        let peers = state.peers.len();
+        let description = if peers == 0 {
+            format!("Copied {kind} locally")
+        } else if state.broadcast(&message, None) {
+            format!("Queued {kind}")
+        } else {
+            format!("Could not send {kind} to every device")
+        };
+        state.last_clip = Some(message);
+        state.last_activity = Some(Activity {
+            description,
+            at: Instant::now(),
+        });
+        drop(state);
+        if peers > 0 {
+            // Best effort, outside the lock: stderr must never stall or panic syncing.
+            let _ = writeln!(
+                std::io::stderr(),
+                "sending {summary} to {peers} connection(s)"
+            );
+        }
     }
 
-    fn remote_clip(&self, connection: u64, id: String, content: Content, from: Option<Origin>) {
-        if !is_valid_clip_id(&id) || too_large(&content) || self.paused.load(Ordering::Relaxed) {
-            return;
+    fn remote_clip(
+        &self,
+        connection: u64,
+        id: String,
+        content: Content,
+        from: Option<Origin>,
+    ) -> bool {
+        if !is_valid_clip_id(&id) || invalid_size(&content) {
+            return false;
         }
-        let mut state = self.state.lock().unwrap();
-        if !state.mark_seen(&id) {
-            return;
+        let _guard = self.applying.lock().unwrap();
+        if self.paused.load(Ordering::Relaxed) {
+            return false;
         }
         let digest = content.digest();
+        let state = self.state.lock().unwrap();
+        if state.seen.contains(&id) {
+            return true;
+        }
+        let version = state.clipboard_version;
         // Versions before 0.4.2 don't say who copied it, so the best guess is
         // the device that sent it here.
         // Content that's already here and was the latest clip keeps its
@@ -695,8 +1269,8 @@ impl Hub {
         // Universal Clipboard, not a new copy.
         let echoed = state
             .last_clip
-            .as_ref()
-            .filter(|last| state.last_hash == Some(digest) && holds(last, &content))
+            .as_deref()
+            .filter(|last| version.is_some_and(|(_, hash)| hash == digest) && holds(last, &content))
             .and_then(origin_of);
         let origin = echoed.or_else(|| claimed_origin(from)).or_else(|| {
             state.peers.get(&connection).map(|peer| Origin {
@@ -708,55 +1282,76 @@ impl Hub {
             .as_ref()
             .map(|origin| origin.name.clone())
             .unwrap_or_default();
-        let message = to_message(id.clone(), content.clone(), origin);
-        // Forwarded so devices that can only reach each other through us still
-        // sync. That includes content already on this clipboard: a device that
-        // was away or restarting when it first went around never got it, and
-        // the phone may have reached only this computer. The ID keeps it from
-        // looping, and devices that already have it don't rewrite it.
-        state.broadcast(&message, Some(connection));
-        state.last_clip = Some(message);
-        if state.last_hash == Some(digest) && state.unwritten != Some(digest) {
-            // Already on this clipboard, e.g. the phone sending back something
-            // it got through Universal Clipboard.
-            return;
-        }
-        state.last_hash = Some(digest);
-        state.unwritten = None;
-        state.last_activity = Some(Activity {
-            description: format!("Received {} from {from}", content.kind()),
-            at: Instant::now(),
-        });
         drop(state);
-        self.history
-            .lock()
-            .unwrap()
-            .add(Direction::Received, Some(from), &id, &content);
-        eprintln!("received {}", content.describe());
-        if let Err(error) = self.clipboard.write(&content) {
-            eprintln!("could not write clipboard: {error:#}");
-            // As when another app held the clipboard on Windows.
-            let mut state = self.state.lock().unwrap();
-            if state.last_hash == Some(digest) {
-                state.unwritten = Some(digest);
+        let mut token = self.clipboard.change_token();
+        let same = version == Some((token, digest));
+        let kind = content.kind();
+        let summary = content.describe();
+        if !same {
+            if let Err(error) = self.apply(&content) {
+                self.problem(format!("Clipboard write failed: {error}"));
+                return false;
             }
+            token = self.clipboard.change_token();
+            let _ = writeln!(std::io::stderr(), "received {summary} from {from}");
+            self.history.lock().unwrap().add(
+                Direction::Received,
+                Some(from.clone()),
+                &id,
+                &content,
+            );
         }
+        let mut state = self.state.lock().unwrap();
+        state.mark_seen(&id);
+        state.clipboard_version = Some((token, digest));
+        let message = Arc::new(to_message(id, content, origin));
+        let forwarded = state.broadcast(&message, Some(connection));
+        state.last_clip = Some(message);
+        if !same {
+            let description = if forwarded {
+                format!("Received {kind} from {from}")
+            } else {
+                format!("Received {kind}; forwarding incomplete")
+            };
+            state.last_activity = Some(Activity {
+                description,
+                at: Instant::now(),
+            });
+        }
+        true
     }
 
     pub fn serve(self: &Arc<Self>, listener: TcpListener) {
+        if let Ok(address) = listener.local_addr() {
+            self.listen_port.store(address.port(), Ordering::Relaxed);
+        }
         let hub = self.clone();
         thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            let last_rejected = Arc::new(Mutex::new(None::<Instant>));
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else {
+                    // Such as too many open files. Retrying right away would spin.
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
                 // Dropping the stream closes it.
-                let Some(slot) = PendingSlot::acquire(&hub.pending, hub.max_pending) else {
+                let Some(slot) = stream.peer_addr().ok().and_then(|peer| {
+                    PendingSlot::acquire(&hub.pending, peer.ip(), hub.max_pending)
+                }) else {
                     continue;
                 };
                 let hub = hub.clone();
+                let last_rejected = last_rejected.clone();
                 thread::spawn(move || {
                     let peer = stream.peer_addr();
                     let mut established = false;
-                    if let Err(error) =
-                        hub.run_connection(stream, Role::Responder, Some(slot), &mut established)
+                    if let Err(error) = hub.run_connection(
+                        stream,
+                        Role::Responder,
+                        Some(slot),
+                        None,
+                        &mut established,
+                    ) && (established || log_due(&mut last_rejected.lock().unwrap()))
                     {
                         eprintln!("connection from {peer:?} ended: {error:#}");
                     }
@@ -768,39 +1363,257 @@ impl Hub {
     /// Keeps a connection to `targets` up, retrying until the list is emptied.
     /// Targets are `host:port`, looked up on each attempt.
     pub fn dial(self: &Arc<Self>, targets: Arc<Mutex<Vec<String>>>) {
+        self.dial_with_options(None, targets, false);
+    }
+
+    /// Like `dial`, for a known peer device ID: pauses while already connected
+    /// to that device instead of opening redundant connections.
+    pub fn dial_device(self: &Arc<Self>, device: String, targets: Arc<Mutex<Vec<String>>>) {
+        self.dial_with_options(Some(device), targets, false);
+    }
+
+    /// Reconnects to known desktop devices from `devices.json` using saved
+    /// local/VPN addresses and `.local` hostname fallback, so peers find each
+    /// other even when mDNS service advertisements are missed or silent.
+    pub fn dial_remembered(self: &Arc<Self>) {
         let hub = self.clone();
         thread::spawn(move || {
+            let mut active: HashMap<String, Arc<Mutex<Vec<String>>>> = HashMap::new();
+            // Count still-retiring workers (blocked in DNS, connect, or a live
+            // session) against the cap until their dialer thread exits.
+            let mut workers: Vec<Weak<Mutex<Vec<String>>>> = Vec::new();
+            let mut seen_generation = 0u64;
+            loop {
+                let desired = hub.remembered_targets();
+                active.retain(|device, shared| {
+                    if let Some(targets) = desired.get(device) {
+                        *shared.lock().unwrap() = targets.clone();
+                        true
+                    } else {
+                        shared.lock().unwrap().clear();
+                        false
+                    }
+                });
+                workers.retain(|worker| worker.strong_count() > 0);
+                for (device, targets) in desired {
+                    if active.contains_key(&device) || workers.len() >= MAX_REMEMBERED_DIALERS {
+                        continue;
+                    }
+                    let shared = Arc::new(Mutex::new(targets));
+                    workers.push(Arc::downgrade(&shared));
+                    active.insert(device.clone(), shared.clone());
+                    hub.dial_with_options(Some(device), shared, true);
+                }
+
+                let (lock, condvar) = &hub.peers_wakeup;
+                let guard = lock.lock().unwrap();
+                if *guard != seen_generation {
+                    seen_generation = *guard;
+                    continue;
+                }
+                let (guard, _) = condvar
+                    .wait_timeout(guard, REMEMBERED_SYNC_INTERVAL)
+                    .unwrap();
+                seen_generation = *guard;
+            }
+        });
+    }
+
+    fn remembered_targets(&self) -> HashMap<String, Vec<String>> {
+        let now = unix_now();
+        let devices = self.devices.lock().unwrap();
+        let mut entries: Vec<(&String, &Known)> = devices
+            .known
+            .iter()
+            .filter(|(id, known)| {
+                id.as_str() != self.device
+                    && !is_phone_name(&known.name)
+                    && (known.last_seen == 0
+                        || now.saturating_sub(known.last_seen) <= MAX_REMEMBERED_AGE_SECS)
+            })
+            .collect();
+        entries.sort_by_key(|(_, known)| std::cmp::Reverse(known.last_seen));
+        let mut desired = HashMap::new();
+        for (id, known) in entries.into_iter().take(MAX_REMEMBERED_DIALERS) {
+            let mut targets: Vec<String> = known
+                .addresses
+                .iter()
+                .filter_map(|entry| parse_rememberable_endpoint(entry))
+                .collect();
+            let preferred_port = targets
+                .first()
+                .and_then(|addr| addr.parse::<SocketAddr>().ok())
+                .map(|addr| addr.port())
+                .unwrap_or(crate::config::DEFAULT_PORT);
+            if let Some(hostname) = local_hostname_candidate(&known.name, preferred_port)
+                && !targets.contains(&hostname)
+            {
+                targets.push(hostname);
+            }
+            if !targets.is_empty() {
+                desired.insert(id.clone(), targets);
+            }
+        }
+        desired
+    }
+
+    fn dial_with_options(
+        self: &Arc<Self>,
+        device: Option<String>,
+        targets: Arc<Mutex<Vec<String>>>,
+        local_only: bool,
+    ) {
+        let hub = self.clone();
+        let timeout = if local_only {
+            REMEMBERED_CONNECT_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        };
+        let max_retry = if local_only {
+            REMEMBERED_MAX_RETRY
+        } else {
+            MAX_RETRY
+        };
+        thread::spawn(move || {
             let mut delay = Duration::from_millis(250);
+            let mut failures = Failures::default();
+            let mut seen_generation = *hub.peers_wakeup.0.lock().unwrap();
             loop {
                 let addresses = targets.lock().unwrap().clone();
                 if addresses.is_empty() {
                     return;
                 }
-                let resolved = addresses
-                    .iter()
-                    .filter_map(|target| target.to_socket_addrs().ok())
-                    .flatten();
-                for address in resolved {
-                    let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) else {
-                        continue;
-                    };
-                    let mut established = false;
-                    if let Err(error) =
-                        hub.run_connection(stream, Role::Initiator, None, &mut established)
-                    {
-                        eprintln!("connection to {address} ended: {error:#}");
-                    }
-                    // Starts over from the first address only after a real
-                    // connection. An address that answers but isn't another
-                    // device in this group, such as this computer itself or
-                    // one in another group, mustn't hide the ones after it.
-                    if established {
-                        delay = Duration::from_millis(250);
-                        break;
+                if device.as_deref().is_some_and(|id| hub.is_connected(id)) {
+                    delay = Duration::from_millis(250);
+                    thread::sleep(CONNECTED_RECHECK_INTERVAL);
+                    continue;
+                }
+
+                // Try numeric endpoints before resolving hostnames (e.g. `.local`),
+                // so a slow mDNS/DNS lookup never delays a working saved IP.
+                let mut numeric = Vec::new();
+                let mut hostnames = Vec::new();
+                for target in &addresses {
+                    match target.parse::<SocketAddr>() {
+                        Ok(addr) => {
+                            if !local_only || rememberable_endpoint(addr).is_some() {
+                                numeric.push(addr);
+                            }
+                        }
+                        Err(_) => hostnames.push(target.clone()),
                     }
                 }
-                thread::sleep(delay);
-                delay = (delay * 2).min(MAX_RETRY);
+                if local_only {
+                    numeric = order_dial_endpoints(numeric);
+                }
+                let sweep_generation = *hub.peers_wakeup.0.lock().unwrap();
+                let mut attempted = Vec::new();
+                let mut connected_expected = false;
+                let try_endpoint = |address: SocketAddr,
+                                    attempted: &mut Vec<SocketAddr>,
+                                    failures: &mut Failures|
+                 -> Option<bool> {
+                    if attempted.contains(&address) {
+                        return Some(false);
+                    }
+                    attempted.push(address);
+                    if targets.lock().unwrap().is_empty() {
+                        return None;
+                    }
+                    if device.as_deref().is_some_and(|id| hub.is_connected(id)) {
+                        return Some(true);
+                    }
+                    let key = address.to_string();
+                    let stream = match TcpStream::connect_timeout(&address, timeout) {
+                        Ok(stream) => {
+                            failures.cleared(&key);
+                            stream
+                        }
+                        Err(error) => {
+                            failures.failed(&key, "can't reach", &error);
+                            return Some(false);
+                        }
+                    };
+                    let mut established = false;
+                    if let Err(error) = hub.run_connection(
+                        stream,
+                        Role::Initiator,
+                        None,
+                        device.as_deref(),
+                        &mut established,
+                    ) {
+                        eprintln!("connection to {address} ended: {error:#}");
+                    }
+                    Some(established)
+                };
+
+                for address in numeric {
+                    if *hub.peers_wakeup.0.lock().unwrap() != sweep_generation {
+                        break;
+                    }
+                    match try_endpoint(address, &mut attempted, &mut failures) {
+                        None => return,
+                        Some(true) => {
+                            connected_expected = true;
+                            break;
+                        }
+                        Some(false) => {}
+                    }
+                }
+
+                if !connected_expected {
+                    'hosts: for host in hostnames {
+                        if targets.lock().unwrap().is_empty() {
+                            return;
+                        }
+                        if device.as_deref().is_some_and(|id| hub.is_connected(id)) {
+                            connected_expected = true;
+                            break;
+                        }
+                        let mut resolved: Vec<SocketAddr> = match host.to_socket_addrs() {
+                            Ok(found) => {
+                                failures.cleared(&host);
+                                found
+                                    .filter(|addr| !local_only || rememberable_endpoint(*addr).is_some())
+                                    .collect()
+                            }
+                            Err(error) => {
+                                failures.failed(&host, "couldn't look up", &error);
+                                continue;
+                            }
+                        };
+                        if local_only {
+                            resolved.sort_by_key(endpoint_priority);
+                        }
+                        for address in resolved {
+                            match try_endpoint(address, &mut attempted, &mut failures) {
+                                None => return,
+                                Some(true) => {
+                                    connected_expected = true;
+                                    break 'hosts;
+                                }
+                                Some(false) => {}
+                            }
+                        }
+                    }
+                }
+
+                if connected_expected {
+                    delay = Duration::from_millis(250);
+                }
+                let (lock, condvar) = &hub.peers_wakeup;
+                let guard = lock.lock().unwrap();
+                let guard = if *guard != seen_generation {
+                    guard
+                } else {
+                    condvar.wait_timeout(guard, delay).unwrap().0
+                };
+                if *guard != seen_generation {
+                    seen_generation = *guard;
+                    delay = Duration::from_millis(250);
+                } else {
+                    delay = (delay * 2).min(max_retry);
+                }
             }
         });
     }
@@ -813,41 +1626,65 @@ impl Hub {
         mut stream: TcpStream,
         role: Role,
         slot: Option<PendingSlot>,
+        expected_device: Option<&str>,
         established: &mut bool,
     ) -> Result<()> {
         stream.set_nodelay(true)?;
+        let peer_addr = stream.peer_addr().ok();
         let mut timed = Deadline {
             stream: &mut stream,
             deadline: Instant::now() + HANDSHAKE_TIMEOUT,
         };
         let (mut sealer, mut opener) = handshake(&mut timed, &self.key, role)?;
         let devices = self.presence(&self.state.lock().unwrap());
+        let own_port = self.listen_port.load(Ordering::Relaxed);
+        let own_addresses = self.own_addresses();
         sealer.send(
             &mut timed,
             &Message::Hello {
+                binary: true,
                 device: self.device.clone(),
                 name: self.name.clone(),
+                port: (own_port > 0).then_some(own_port),
+                addresses: own_addresses,
                 devices,
             },
         )?;
         // Nothing is shared until the peer proves it holds the group key.
         // Until then, its frame is kept small.
         let Message::Hello {
+            binary,
             device,
             name,
+            port: peer_port,
+            addresses: peer_addresses,
             devices: reported,
         } = opener.recv_limited(&mut timed, MAX_HELLO_FRAME)?
         else {
             bail!("peer skipped its hello");
         };
         drop(slot);
-        if device == self.device {
+        if device == self.device || !crate::config::is_valid_device_id(&device) {
             return Ok(());
         }
-        stream.set_write_timeout(None)?;
+        let name = clipped_device_name(&name);
+        // A DHCP-reassigned address may now belong to a different device in
+        // the group. Reject it for this device-specific dialer so it continues
+        // to the remaining candidate addresses for `expected_device`.
+        if expected_device.is_some_and(|want| want != device) {
+            return Ok(());
+        }
+        stream.set_write_timeout(Some(READ_TIMEOUT))?;
         stream.set_read_timeout(Some(READ_TIMEOUT))?;
+        // Clone before registering in `state.peers` so a clone error can never
+        // leave a permanently connected phantom peer behind.
+        let writer_stream = stream.try_clone()?;
+        let live_socket = stream
+            .local_addr()
+            .ok()
+            .and_then(|addr| stream.try_clone().ok().map(|sock| (addr.ip(), sock)));
 
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(64);
         let connection = {
             let mut state = self.state.lock().unwrap();
             let connection = state.next_connection;
@@ -858,22 +1695,52 @@ impl Hub {
                     device: device.clone(),
                     name: name.clone(),
                     sender,
+                    binary,
+                    pending: Arc::default(),
                     reported: Vec::new(),
                 },
             );
+            if let Some(entry) = live_socket {
+                state.live_sockets.insert(connection, entry);
+            }
             connection
         };
         *established = true;
         eprintln!("connected to {name}");
-        self.devices.lock().unwrap().saw(&device, &name);
+        let (remembered_addr, prefer_front) = match role {
+            Role::Initiator => (peer_addr.and_then(rememberable_endpoint), true),
+            Role::Responder => match peer_port {
+                Some(port) if port > 0 => (
+                    peer_addr
+                        .map(|addr| SocketAddr::new(addr.ip(), port))
+                        .and_then(rememberable_endpoint),
+                    true,
+                ),
+                None if !is_phone_name(&name) => (
+                    peer_addr
+                        .map(|addr| SocketAddr::new(addr.ip(), crate::config::DEFAULT_PORT))
+                        .and_then(rememberable_endpoint),
+                    false,
+                ),
+                _ => (None, false),
+            },
+        };
+        let peer_addresses = select_endpoints(&peer_addresses, MAX_PEER_ADDRESSES);
+        if self.devices.lock().unwrap().saw_with_addresses(
+            &device,
+            &name,
+            remembered_addr.map(|addr| (addr, prefer_front)),
+            &peer_addresses,
+        ) {
+            self.notify_peers_changed();
+        }
         self.reported(connection, reported);
         // Includes the new peer: its hello was built before it was added
         // here, so a change in between would otherwise never reach it.
         self.announce(None);
 
-        let writer_stream = stream.try_clone()?;
-        let writer = thread::spawn(move || write_loop(writer_stream, sealer, receiver));
-        let result = match self.read_loop(&mut stream, &mut opener, connection) {
+        let writer = thread::spawn(move || write_loop(writer_stream, sealer, receiver, binary));
+        let result = match self.read_loop(&mut stream, &mut opener, connection, binary) {
             // The peer hung up between frames, which is how phones finish.
             Err(error)
                 if error
@@ -885,7 +1752,11 @@ impl Hub {
             other => other,
         };
 
-        self.state.lock().unwrap().peers.remove(&connection);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.peers.remove(&connection);
+            state.live_sockets.remove(&connection);
+        }
         self.devices.lock().unwrap().saw(&device, &name);
         self.announce(None);
         let _ = stream.shutdown(Shutdown::Both);
@@ -899,19 +1770,83 @@ impl Hub {
         stream: &mut TcpStream,
         opener: &mut Opener,
         connection: u64,
+        binary: bool,
     ) -> Result<()> {
         loop {
-            match opener.recv(stream)? {
-                Message::Clip { id, text, from } => {
-                    self.remote_clip(connection, id, Content::Text(text), from)
+            let message = opener.recv(stream)?;
+            let success = matches!(message, Message::Ack { .. });
+            let (id, content, from) = match message {
+                Message::Clip { id, text, from } => (id, Content::Text(text), from),
+                Message::Image { id, png, from }
+                    if (1..=crate::protocol::LEGACY_IMAGE).contains(&png.len()) =>
+                {
+                    (id, Content::Image(png), from)
                 }
-                Message::Image { id, png, from } => {
-                    self.remote_clip(connection, id, Content::Image(png), from)
+                Message::Blob { id, size, from } if binary => {
+                    (id, Content::Image(opener.receive_blob(stream, size)?), from)
                 }
-                Message::Latest => self.send_latest(connection),
-                Message::Devices { devices } => self.reported(connection, devices),
-                Message::Ping | Message::Unknown => {}
-                Message::Hello { .. } => bail!("unexpected hello"),
+                Message::Latest => {
+                    self.send_latest(connection);
+                    continue;
+                }
+                Message::Devices { devices } => {
+                    self.reported(connection, devices);
+                    continue;
+                }
+                Message::Endpoints { addresses } => {
+                    let advertised = select_endpoints(&addresses, MAX_PEER_ADDRESSES);
+                    if advertised.is_empty() {
+                        continue;
+                    }
+                    let peer_device = self
+                        .state
+                        .lock()
+                        .unwrap()
+                        .peers
+                        .get(&connection)
+                        .map(|peer| peer.device.clone());
+                    if let Some(peer_device) = peer_device
+                        && self
+                            .devices
+                            .lock()
+                            .unwrap()
+                            .add_addresses(&peer_device, &advertised)
+                    {
+                        self.notify_peers_changed();
+                        self.announce(Some(connection));
+                    }
+                    continue;
+                }
+                Message::Ping | Message::Unknown | Message::Empty => continue,
+                Message::Ack { ref id } | Message::Failed { ref id } => {
+                    let mut state = self.state.lock().unwrap();
+                    if matches!(state.last_clip.as_deref(), Some(Message::Clip { id: last, .. } | Message::Image { id: last, .. }) if last == id)
+                    {
+                        let name = &state.peers[&connection].name;
+                        let description = if success {
+                            format!("Delivered to {name}")
+                        } else {
+                            format!("Could not deliver to {name}")
+                        };
+                        state.last_activity = Some(Activity {
+                            description,
+                            at: Instant::now(),
+                        });
+                    }
+                    continue;
+                }
+                _ => bail!("unexpected message"),
+            };
+            let applied = self.remote_clip(connection, id.clone(), content, from);
+            if binary {
+                let reply = if applied {
+                    Message::Ack { id }
+                } else {
+                    Message::Failed { id }
+                };
+                if !self.state.lock().unwrap().peers[&connection].enqueue(Arc::new(reply)) {
+                    bail!("delivery response queue full");
+                }
             }
         }
     }
@@ -921,20 +1856,78 @@ impl Hub {
             return;
         }
         let state = self.state.lock().unwrap();
-        if let (Some(clip), Some(peer)) = (&state.last_clip, state.peers.get(&connection)) {
-            let _ = peer.sender.send(clip.clone());
+        if let Some(peer) = state.peers.get(&connection) {
+            match &state.last_clip {
+                Some(clip) => {
+                    peer.enqueue(clip.clone());
+                }
+                None if peer.binary => {
+                    peer.enqueue(Arc::new(Message::Empty));
+                }
+                None => {}
+            }
         }
     }
 }
 
-fn write_loop(mut stream: TcpStream, mut sealer: Sealer, messages: mpsc::Receiver<Message>) {
+/// Why each address a dialer tries last failed, so the log says when one
+/// starts failing or fails differently, not every few seconds while a
+/// device sleeps.
+#[derive(Default)]
+struct Failures(HashMap<String, String>);
+
+impl Failures {
+    fn failed(&mut self, target: &str, what: &str, error: &std::io::Error) {
+        if let Some(line) = self.note(target, what, error) {
+            eprintln!("{line}");
+        }
+    }
+
+    /// The line to log, if this failure is news.
+    fn note(&mut self, target: &str, what: &str, error: &std::io::Error) -> Option<String> {
+        let reason = format!("{what}: {error}");
+        if self.0.get(target) == Some(&reason) {
+            return None;
+        }
+        self.0.insert(target.to_owned(), reason);
+        let mut line = format!("{what} {target}: {error}");
+        // How macOS reports an app it keeps off the local network, though an
+        // ordinary routing problem looks the same.
+        if cfg!(target_os = "macos") && error.raw_os_error() == Some(65) {
+            line.push_str(
+                " (if this keeps happening, check System Settings › Privacy & Security › Local Network)",
+            );
+        }
+        Some(line)
+    }
+
+    fn cleared(&mut self, target: &str) {
+        self.0.remove(target);
+    }
+}
+
+/// Whether to log now, at most once per `REJECTED_LOG_INTERVAL`.
+fn log_due(last: &mut Option<Instant>) -> bool {
+    let due = last.is_none_or(|at| at.elapsed() >= REJECTED_LOG_INTERVAL);
+    if due {
+        *last = Some(Instant::now());
+    }
+    due
+}
+
+fn write_loop(
+    mut stream: TcpStream,
+    mut sealer: Sealer,
+    messages: mpsc::Receiver<Queued>,
+    binary: bool,
+) {
     loop {
-        let message = match messages.recv_timeout(PING_INTERVAL) {
-            Ok(message) => message,
-            Err(RecvTimeoutError::Timeout) => Message::Ping,
+        let result = match messages.recv_timeout(PING_INTERVAL) {
+            Ok(queued) => sealer.send_clip(&mut stream, &queued.message, binary),
+            Err(RecvTimeoutError::Timeout) => sealer.send(&mut stream, &Message::Ping),
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        if sealer.send(&mut stream, &message).is_err() {
+        if result.is_err() {
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
@@ -944,6 +1937,24 @@ fn write_loop(mut stream: TcpStream, mut sealer: Sealer, messages: mpsc::Receive
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct BusyClipboard(AtomicUsize);
+
+    impl Clipboard for BusyClipboard {
+        fn change_token(&self) -> u64 {
+            0
+        }
+        fn read(&self) -> Result<Option<Content>> {
+            Ok(None)
+        }
+        fn write(&self, _: &Content) -> Result<()> {
+            if self.0.fetch_add(1, Ordering::Relaxed) < 5 {
+                bail!("locked");
+            }
+            Ok(())
+        }
+    }
     use crate::clipboard::MemoryClipboard;
 
     fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
@@ -971,6 +1982,104 @@ mod tests {
     }
 
     #[test]
+    fn dial_failures_are_logged_once_until_they_change() {
+        let mut failures = Failures::default();
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert!(failures.note("a:1", "can't reach", &refused).is_some());
+        assert!(failures.note("a:1", "can't reach", &refused).is_none());
+        assert!(failures.note("b:1", "can't reach", &refused).is_some());
+        assert!(failures.note("a:1", "can't reach", &timeout).is_some());
+        failures.cleared("a:1");
+        assert!(failures.note("a:1", "can't reach", &timeout).is_some());
+    }
+
+    #[test]
+    fn rejected_connections_are_logged_at_most_once_per_interval() {
+        let mut last = None;
+        assert!(log_due(&mut last));
+        assert!(!log_due(&mut last));
+        last = Instant::now().checked_sub(REJECTED_LOG_INTERVAL);
+        assert!(log_due(&mut last));
+    }
+
+    #[test]
+    fn empty_text_is_neither_sent_nor_applied() {
+        let clipboard = Arc::new(crate::clipboard::MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "local".into(), "test".into(), clipboard.clone());
+        hub.local_change(1, Content::Text("keep".into()));
+        clipboard.copy("keep");
+        let latest = hub.state.lock().unwrap().last_clip.clone();
+        hub.local_change(2, Content::Text(String::new()));
+        assert!(!hub.remote_clip(0, "ab".into(), Content::Text(String::new()), None));
+        assert_eq!(latest, hub.state.lock().unwrap().last_clip);
+        assert_eq!(clipboard.current().as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn empty_images_never_replace_latest() {
+        let clipboard = Arc::new(crate::clipboard::MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "local".into(), "test".into(), clipboard);
+        hub.local_change(1, Content::Text("keep".into()));
+        let latest = hub.state.lock().unwrap().last_clip.clone();
+        hub.local_change(2, Content::Image(vec![]));
+        assert!(!hub.remote_clip(0, "ab".into(), Content::Image(vec![]), None));
+        assert_eq!(latest, hub.state.lock().unwrap().last_clip);
+    }
+
+    #[test]
+    fn slow_peer_releases_byte_budget_on_drop_and_queue_rejection() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let peer = Peer {
+            device: "test".into(),
+            name: "test".into(),
+            sender,
+            binary: true,
+            pending: Arc::default(),
+            reported: vec![],
+        };
+        let image = Arc::new(Message::Image {
+            from: None,
+            id: "test".into(),
+            png: vec![1; 1024],
+        });
+        assert!(peer.enqueue(image.clone()));
+        assert!(!peer.enqueue(image.clone()));
+        assert_eq!(peer.pending.load(Ordering::Relaxed), 1024);
+        drop(receiver.recv().unwrap());
+        assert_eq!(peer.pending.load(Ordering::Relaxed), 0);
+        peer.pending.store(128 * 1024 * 1024, Ordering::Relaxed);
+        assert!(!peer.enqueue(image));
+        assert!(peer.enqueue(Arc::new(Message::Empty)));
+    }
+
+    #[test]
+    fn copying_the_same_text_again_creates_a_new_delivery() {
+        let clipboard = Arc::new(crate::clipboard::MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "local".into(), "test".into(), clipboard.clone());
+        let copy = || {
+            clipboard.copy("same");
+            hub.local_change(clipboard.change_token(), clipboard.read().unwrap().unwrap());
+            hub.state.lock().unwrap().last_clip.clone().unwrap()
+        };
+        let first = copy();
+        let second = copy();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn failed_write_does_not_consume_clip_id_or_publish_content() {
+        let clipboard = Arc::new(BusyClipboard::default());
+        let hub = Hub::new([0; 32], "local".into(), "test".into(), clipboard.clone());
+        let deliver = || hub.remote_clip(0, "ab".into(), Content::Text("retry".into()), None);
+        assert!(!deliver());
+        assert!(hub.state.lock().unwrap().last_clip.is_none());
+        assert!(deliver());
+        assert!(deliver());
+        assert_eq!(clipboard.0.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
     fn pending_handshakes_are_capped() {
         let key = [4; 32];
         let mut hub = Hub::new(
@@ -983,7 +2092,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         hub.serve(listener);
-        let pending = || hub.pending.load(Ordering::Acquire);
+        let pending = || hub.pending.lock().unwrap().values().sum::<usize>();
 
         let mut first = TcpStream::connect(address).unwrap();
         let mut second = TcpStream::connect(address).unwrap();
@@ -1009,8 +2118,11 @@ mod tests {
             .send(
                 &mut peer,
                 &Message::Hello {
+                    binary: false,
                     device: "b".into(),
                     name: "B".into(),
+                    port: None,
+                    addresses: Vec::new(),
                     devices: Vec::new(),
                 },
             )
@@ -1031,6 +2143,27 @@ mod tests {
         drop(third);
         wait_until("none pending", || pending() == 0);
         drop(peer);
+    }
+
+    #[test]
+    fn one_address_cannot_hold_every_pending_place() {
+        let pending = Arc::default();
+        let stalling: IpAddr = "192.168.1.66".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.168.1.66".parse().unwrap();
+        let phone: IpAddr = "192.168.1.20".parse().unwrap();
+        let acquire = |address| PendingSlot::acquire(&pending, address, MAX_PENDING_HANDSHAKES);
+
+        let mut held: Vec<_> = (0..MAX_PENDING_PER_ADDRESS)
+            .map(|_| acquire(stalling).unwrap())
+            .collect();
+        assert!(acquire(stalling).is_none());
+        assert!(acquire(mapped).is_none());
+        drop(acquire(phone).expect("another device was kept out"));
+
+        held.pop();
+        held.push(acquire(stalling).expect("a freed place wasn't given back"));
+        drop(held);
+        assert!(pending.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1071,13 +2204,15 @@ mod tests {
     fn invalid_remote_ids_are_dropped_before_sync() {
         let clipboard = Arc::new(MemoryClipboard::default());
         let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard.clone());
-        let (sender, forwarded) = mpsc::channel();
+        let (sender, forwarded) = mpsc::sync_channel(64);
         hub.state.lock().unwrap().peers.insert(
             2,
             Peer {
                 device: "b".into(),
                 name: "B".into(),
                 sender,
+                pending: Arc::default(),
+                binary: false,
                 reported: Vec::new(),
             },
         );
@@ -1087,7 +2222,12 @@ mod tests {
             hub.remote_clip(1, id.into(), Content::Image(vec![1]), None);
         }
         assert_eq!(clipboard.writes(), 0);
-        assert!(forwarded.try_recv().is_err());
+        assert!(
+            forwarded
+                .try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
         assert!(hub.state.lock().unwrap().last_clip.is_none());
         assert!(hub.state.lock().unwrap().seen.is_empty());
         assert_eq!(hub.history.lock().unwrap().version, 0);
@@ -1095,97 +2235,24 @@ mod tests {
         for id in ["0", &"f".repeat(64)] {
             hub.remote_clip(1, id.into(), Content::Text(id.into()), None);
             assert_eq!(clipboard.current().as_deref(), Some(id));
-            assert!(matches!(forwarded.try_recv(), Ok(Message::Clip { id: got, .. }) if got == id));
+            assert!(
+                matches!(forwarded.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id: got, .. }) if got == id)
+            );
         }
     }
 
-    /// Fails the first write, like Windows when another app holds the clipboard.
-    #[derive(Default)]
-    struct BusyOnceClipboard {
-        inner: MemoryClipboard,
-        failed: AtomicBool,
-    }
-
-    impl Clipboard for BusyOnceClipboard {
-        fn change_token(&self) -> u64 {
-            self.inner.change_token()
-        }
-        fn read(&self) -> Result<Option<Content>> {
-            self.inner.read()
-        }
-        fn write(&self, content: &Content) -> Result<()> {
-            if !self.failed.swap(true, Ordering::Relaxed) {
-                bail!("clipboard is busy");
-            }
-            self.inner.write(content)
-        }
-    }
-
-    /// Changes the clipboard, then fails, like Windows putting the PNG of an
-    /// image but not its bitmap.
-    #[derive(Default)]
-    struct PartialClipboard(MemoryClipboard);
-
-    impl Clipboard for PartialClipboard {
-        fn change_token(&self) -> u64 {
-            self.0.change_token()
-        }
-        fn read(&self) -> Result<Option<Content>> {
-            self.0.read()
-        }
-        fn write(&self, content: &Content) -> Result<()> {
-            self.0.write(content)?;
-            bail!("couldn't put the bitmap");
-        }
-    }
-
-    #[test]
-    fn a_partly_written_clip_is_not_sent_back_out() {
-        let clipboard = Arc::new(PartialClipboard::default());
-        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard.clone());
-        let (sender, peer) = mpsc::channel();
-        hub.state.lock().unwrap().peers.insert(
-            3,
-            Peer {
-                device: "c".into(),
-                name: "C".into(),
-                sender,
-                reported: Vec::new(),
-            },
-        );
-        hub.remote_clip(2, "a1".into(), Content::Text("from the phone".into()), None);
-        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a1"));
-        // What the watcher does when it sees the clipboard changed.
-        hub.local_change();
-        assert!(peer.try_recv().is_err());
-        // Sent again, it's written again.
-        let token = clipboard.change_token();
-        hub.remote_clip(2, "a2".into(), Content::Text("from the phone".into()), None);
-        assert_ne!(clipboard.change_token(), token);
-    }
-
-    #[test]
-    fn a_clip_that_could_not_be_written_is_written_when_sent_again() {
-        let clipboard = Arc::new(BusyOnceClipboard::default());
-        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard.clone());
-        let text = || Content::Text("from the phone".into());
-        hub.remote_clip(2, "a1".into(), text(), None);
-        assert_eq!(clipboard.inner.current(), None);
-        // The phone sends it again with a new ID.
-        hub.remote_clip(2, "a2".into(), text(), None);
-        assert_eq!(clipboard.inner.current().as_deref(), Some("from the phone"));
-    }
-
-    fn hub_with_peer() -> (Arc<Hub>, mpsc::Receiver<Message>) {
+    fn hub_with_peer() -> (Arc<Hub>, mpsc::Receiver<Queued>) {
         let clipboard = Arc::new(MemoryClipboard::default());
         let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard);
-        let (sender, received) = mpsc::channel();
+        let (sender, received) = mpsc::sync_channel(64);
         hub.state.lock().unwrap().peers.insert(
             2,
             Peer {
                 device: "b".into(),
                 name: "B".into(),
                 sender,
+                pending: Arc::default(),
+                binary: false,
                 reported: Vec::new(),
             },
         );
@@ -1215,14 +2282,17 @@ mod tests {
             Some(home.clone()),
         );
         hub.send_latest(2);
-        assert_eq!(sent_origin(peer.try_recv()), Some(home));
+        assert_eq!(
+            sent_origin(peer.try_recv().map(|queued| (*queued.message).clone())),
+            Some(home)
+        );
         let history = hub.history.lock().unwrap().to_json().to_string();
         assert!(history.contains("Home Mac"), "{history}");
 
         // An older version doesn't say, so it's B, which sent it here.
         hub.remote_clip(2, "a2".into(), Content::Text("y".into()), None);
         hub.send_latest(2);
-        let b = sent_origin(peer.try_recv()).unwrap();
+        let b = sent_origin(peer.try_recv().map(|queued| (*queued.message).clone())).unwrap();
         assert_eq!((b.device.as_str(), b.name.as_str()), ("b", "B"));
 
         // A malformed origin is ignored the same way.
@@ -1232,12 +2302,20 @@ mod tests {
         };
         hub.remote_clip(2, "a3".into(), Content::Text("z".into()), Some(bad));
         hub.send_latest(2);
-        assert_eq!(sent_origin(peer.try_recv()).unwrap().device, "b");
+        assert_eq!(
+            sent_origin(peer.try_recv().map(|queued| (*queued.message).clone()))
+                .unwrap()
+                .device,
+            "b"
+        );
 
         // A local copy names this computer.
         hub.clipboard.write(&Content::Text("mine".into())).unwrap();
-        hub.local_change();
-        let mine = sent_origin(peer.try_recv()).unwrap();
+        hub.local_change(
+            hub.clipboard.change_token(),
+            hub.clipboard.read().unwrap().unwrap(),
+        );
+        let mine = sent_origin(peer.try_recv().map(|queued| (*queued.message).clone())).unwrap();
         assert_eq!((mine.device.as_str(), mine.name.as_str()), ("a", "A"));
 
         // The phone sends it back with a new ID, as after Universal
@@ -1248,7 +2326,7 @@ mod tests {
         };
         hub.remote_clip(2, "a4".into(), Content::Text("mine".into()), Some(phone));
         hub.send_latest(2);
-        let echo = sent_origin(peer.try_recv()).unwrap();
+        let echo = sent_origin(peer.try_recv().map(|queued| (*queued.message).clone())).unwrap();
         assert_eq!(echo.device, "a");
     }
 
@@ -1256,98 +2334,150 @@ mod tests {
     fn latest_is_not_answered_while_paused() {
         let (hub, peer) = hub_with_peer();
         hub.remote_clip(1, "a1".into(), Content::Text("secret".into()), None);
-        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a1"));
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a1")
+        );
 
         hub.send_latest(2);
-        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a1"));
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a1")
+        );
 
         hub.set_paused(true);
         hub.send_latest(2);
-        assert!(peer.try_recv().is_err());
+        assert!(
+            peer.try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
 
         hub.set_paused(false);
         hub.send_latest(2);
-        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a1"));
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a1")
+        );
     }
 
     #[test]
     fn deleting_or_clearing_history_drops_last_clip() {
         let (hub, peer) = hub_with_peer();
         hub.remote_clip(1, "a1".into(), Content::Text("first".into()), None);
-        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a1"));
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a1")
+        );
         hub.remote_clip(1, "a2".into(), Content::Text("second".into()), None);
-        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a2"));
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a2")
+        );
 
         // Deleting an older clip leaves the latest intact.
         hub.forget_clip("a1");
         assert!(hub.history.lock().unwrap().content("a1").is_err());
         hub.send_latest(2);
-        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a2"));
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a2")
+        );
 
         // Deleting the latest clip drops last_clip too.
         hub.forget_clip("a2");
         assert!(hub.history.lock().unwrap().content("a2").is_err());
         assert!(hub.state.lock().unwrap().last_clip.is_none());
         hub.send_latest(2);
-        assert!(peer.try_recv().is_err());
+        assert!(
+            peer.try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
 
         // Same for an image clip.
         hub.remote_clip(1, "a3".into(), Content::Image(vec![1, 2, 3]), None);
-        assert!(matches!(peer.try_recv(), Ok(Message::Image { id, .. }) if id == "a3"));
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Image { id, .. }) if id == "a3")
+        );
         hub.forget_clip("a3");
         assert!(hub.history.lock().unwrap().content("a3").is_err());
         assert!(hub.state.lock().unwrap().last_clip.is_none());
         hub.send_latest(2);
-        assert!(peer.try_recv().is_err());
+        assert!(
+            peer.try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
 
         // Clearing history drops last_clip.
         hub.remote_clip(1, "a4".into(), Content::Text("cleared".into()), None);
-        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a4"));
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a4")
+        );
         hub.clear_history();
         assert!(hub.history.lock().unwrap().content("a4").is_err());
         assert!(hub.state.lock().unwrap().last_clip.is_none());
         hub.send_latest(2);
-        assert!(peer.try_recv().is_err());
+        assert!(
+            peer.try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
 
         // Leaving the group also drops last_clip.
         hub.remote_clip(1, "a5".into(), Content::Text("left".into()), None);
-        assert!(matches!(peer.try_recv(), Ok(Message::Clip { id, .. }) if id == "a5"));
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { id, .. }) if id == "a5")
+        );
         hub.leave();
         assert!(hub.is_paused());
         assert!(hub.state.lock().unwrap().last_clip.is_none());
         hub.set_paused(false);
         hub.send_latest(2);
-        assert!(peer.try_recv().is_err());
+        assert!(
+            peer.try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
     }
 
     #[test]
     fn copied_invite_links_are_not_sent_or_recorded() {
         let clipboard = Arc::new(MemoryClipboard::default());
         let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard.clone());
-        let (sender, peer) = mpsc::channel();
+        let (sender, peer) = mpsc::sync_channel(64);
         hub.state.lock().unwrap().peers.insert(
             2,
             Peer {
                 device: "b".into(),
                 name: "B".into(),
                 sender,
+                pending: Arc::default(),
+                binary: false,
                 reported: Vec::new(),
             },
         );
 
         for link in ["carryover://join?code=abc", "  COPYBLIP://join?code=abc\n"] {
             clipboard.copy(link);
-            hub.local_change();
+            hub.local_change(
+                hub.clipboard.change_token(),
+                hub.clipboard.read().unwrap().unwrap(),
+            );
         }
-        assert!(peer.try_recv().is_err());
+        assert!(
+            peer.try_recv()
+                .map(|queued| (*queued.message).clone())
+                .is_err()
+        );
         assert_eq!(hub.history.lock().unwrap().version, 0);
         assert!(hub.state.lock().unwrap().last_clip.is_none());
-        assert!(hub.state.lock().unwrap().last_hash.is_some());
+        assert!(hub.state.lock().unwrap().clipboard_version.is_some());
 
         // Ordinary text still syncs.
         clipboard.copy("hello");
-        hub.local_change();
-        assert!(matches!(peer.try_recv(), Ok(Message::Clip { text, .. }) if text == "hello"));
+        hub.local_change(
+            hub.clipboard.change_token(),
+            hub.clipboard.read().unwrap().unwrap(),
+        );
+        assert!(
+            matches!(peer.try_recv().map(|queued| (*queued.message).clone()), Ok(Message::Clip { text, .. }) if text == "hello")
+        );
     }
 
     #[test]
@@ -1371,6 +2501,7 @@ mod tests {
             // display last_seen is capped to now, and forgetting still suppresses
             // replays of the exact same stale report.
             last_seen: now + 7200,
+            addresses: Vec::new(),
         };
         hub.reported(1, vec![stale_report.clone()]);
         let status = hub.status();
@@ -1396,6 +2527,7 @@ mod tests {
                 name: "cole-linux".into(),
                 connected: true,
                 last_seen: now,
+                addresses: Vec::new(),
             }],
         );
         assert_eq!(reloaded.status().devices.len(), 1);
@@ -1410,6 +2542,7 @@ mod tests {
                 name: "cole-linux".into(),
                 connected: false,
                 last_seen: unix_now() + 120,
+                addresses: Vec::new(),
             }],
         );
         assert_eq!(reloaded.status().devices.len(), 1);
@@ -1436,6 +2569,307 @@ mod tests {
         trim_forgotten(&mut devices.forgotten);
         assert_eq!(devices.forgotten.len(), MAX_FORGOTTEN);
         assert!(!devices.forgotten.contains_key("d-0"));
-        assert!(devices.forgotten.contains_key(&format!("d-{}", MAX_FORGOTTEN + 19)));
+        assert!(
+            devices
+                .forgotten
+                .contains_key(&format!("d-{}", MAX_FORGOTTEN + 19))
+        );
+    }
+
+    struct DelayedClipboard {
+        state: Mutex<(u64, Option<Content>)>,
+    }
+
+    impl DelayedClipboard {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new((0, None)),
+            }
+        }
+
+        fn settle_ownership(&self, content: Content) -> u64 {
+            let mut state = self.state.lock().unwrap();
+            state.0 += 1;
+            state.1 = Some(content);
+            state.0
+        }
+    }
+
+    impl Clipboard for DelayedClipboard {
+        fn delayed_ownership(&self) -> bool {
+            true
+        }
+
+        fn change_token(&self) -> u64 {
+            self.state.lock().unwrap().0
+        }
+
+        fn read(&self) -> Result<Option<Content>> {
+            Ok(self.state.lock().unwrap().1.clone())
+        }
+
+        fn write(&self, _content: &Content) -> Result<()> {
+            // Simulates xclip/wl-copy returning before claiming selection ownership:
+            // change_token() has not advanced yet.
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn delayed_ownership_suppresses_echo_after_remote_apply() {
+        let clipboard = Arc::new(DelayedClipboard::new());
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard.clone());
+        let (sender, peer) = mpsc::sync_channel(64);
+        hub.state.lock().unwrap().peers.insert(
+            1,
+            Peer {
+                device: "b".into(),
+                name: "B".into(),
+                sender,
+                pending: Arc::default(),
+                binary: true,
+                reported: Vec::new(),
+            },
+        );
+
+        let text = Content::Text("from peer".into());
+        assert!(hub.remote_clip(1, "ab".into(), text.clone(), None));
+        assert!(peer.try_recv().is_err());
+
+        // Selection ownership finishes settling after remote_clip returned, advancing the token.
+        let token = clipboard.settle_ownership(text.clone());
+        hub.local_change(token, text);
+        assert!(peer.try_recv().is_err());
+
+        // A genuinely different local copy still syncs.
+        let next_text = Content::Text("new local".into());
+        let next_token = clipboard.settle_ownership(next_text.clone());
+        hub.local_change(next_token, next_text);
+        assert!(matches!(
+            peer.try_recv().map(|queued| (*queued.message).clone()),
+            Ok(Message::Clip { text, .. }) if text == "new local"
+        ));
+    }
+
+    #[test]
+    fn remote_clip_does_not_echo_back_to_sender() {
+        let clipboard = Arc::new(MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "a".into(), "A".into(), clipboard);
+        let (sender1, peer1) = mpsc::sync_channel(64);
+        let (sender2, peer2) = mpsc::sync_channel(64);
+        {
+            let mut state = hub.state.lock().unwrap();
+            state.peers.insert(
+                1,
+                Peer {
+                    device: "b".into(),
+                    name: "B".into(),
+                    sender: sender1,
+                    pending: Arc::default(),
+                    binary: true,
+                    reported: Vec::new(),
+                },
+            );
+            state.peers.insert(
+                2,
+                Peer {
+                    device: "c".into(),
+                    name: "C".into(),
+                    sender: sender2,
+                    pending: Arc::default(),
+                    binary: true,
+                    reported: Vec::new(),
+                },
+            );
+        }
+
+        assert!(hub.remote_clip(1, "cd".into(), Content::Text("relay".into()), None));
+        assert!(peer1.try_recv().is_err());
+        assert!(matches!(
+            peer2.try_recv().map(|queued| (*queued.message).clone()),
+            Ok(Message::Clip { id, text, .. }) if id == "cd" && text == "relay"
+        ));
+    }
+
+    #[test]
+    fn rememberable_endpoints_and_local_hostnames_filter_safely() {
+        for accepted in [
+            "192.168.50.44:47820",
+            "10.0.0.8:47820",
+            "100.64.0.5:47820",
+            "169.254.1.2:47820",
+            "[fd7a:115c:a1e0::5]:47820",
+        ] {
+            assert_eq!(
+                parse_rememberable_endpoint(accepted).as_deref(),
+                Some(accepted),
+                "should accept {accepted}"
+            );
+        }
+        for rejected in [
+            "127.0.0.1:47820",
+            "[::1]:47820",
+            "8.8.8.8:47820",
+            "100.63.255.255:47820",
+            "100.128.0.0:47820",
+            "192.168.50.44:0",
+            "[fe80::1]:47820",
+        ] {
+            assert_eq!(
+                parse_rememberable_endpoint(rejected),
+                None,
+                "should reject {rejected}"
+            );
+        }
+        assert_eq!(
+            local_hostname_candidate("coles-Mac-Mini", 47820).as_deref(),
+            Some("coles-Mac-Mini.local:47820")
+        );
+        assert_eq!(
+            local_hostname_candidate("MacBook-Pro.local", 50000).as_deref(),
+            Some("MacBook-Pro.local:50000")
+        );
+        assert_eq!(local_hostname_candidate("coles-Mac-Mini", 0), None);
+        assert_eq!(local_hostname_candidate("iPhone", 47820), None);
+        assert_eq!(local_hostname_candidate("Cole's iPad", 47820), None);
+        assert_eq!(local_hostname_candidate("bad host name", 47820), None);
+        assert_eq!(local_hostname_candidate("-leading", 47820), None);
+    }
+
+    #[test]
+    fn devices_persist_and_merge_only_local_peer_addresses() {
+        let dir = std::env::temp_dir().join(format!(
+            "copyblip-addresses-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("devices.json");
+        let clipboard = Arc::new(MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "self".into(), "Linux".into(), clipboard.clone());
+        hub.remember_devices(path.clone());
+
+        assert!(hub.devices.lock().unwrap().saw_with_address(
+            "mac",
+            "coles-Mac-Mini",
+            Some("192.168.50.44:47820".into()),
+            true,
+        ));
+        // A later saw() without an address keeps previously verified endpoints.
+        hub.devices.lock().unwrap().saw("mac", "coles-Mac-Mini");
+        hub.reported(
+            1,
+            vec![Presence {
+                device: "mac".into(),
+                name: "coles-Mac-Mini".into(),
+                connected: true,
+                last_seen: unix_now(),
+                addresses: vec![
+                    "8.8.8.8:47820".into(),
+                    "127.0.0.1:47820".into(),
+                    "100.64.0.5:47820".into(),
+                ],
+            }],
+        );
+
+        let reloaded = Hub::new([0; 32], "self".into(), "Linux".into(), clipboard);
+        reloaded.remember_devices(path);
+        let targets = reloaded.remembered_targets();
+        assert_eq!(
+            targets.get("mac").unwrap(),
+            &vec![
+                "192.168.50.44:47820".to_owned(),
+                "100.64.0.5:47820".to_owned(),
+                "coles-Mac-Mini.local:47820".to_owned(),
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vpn_endpoints_survive_lan_crowding_and_own_selection() {
+        let crowded = vec![
+            "192.168.50.10:47820".to_owned(),
+            "172.17.0.1:47820".to_owned(),
+            "172.18.0.1:47820".to_owned(),
+            "172.19.0.1:47820".to_owned(),
+            "172.20.0.1:47820".to_owned(),
+            "100.64.0.7:47820".to_owned(),
+        ];
+        assert_eq!(
+            select_endpoints(&crowded, MAX_PRESENCE_ADDRESSES),
+            vec![
+                "192.168.50.10:47820",
+                "172.17.0.1:47820",
+                "172.18.0.1:47820",
+                "100.64.0.7:47820",
+            ]
+        );
+
+        let own = select_own_endpoints(
+            [
+                IpAddr::from([127, 0, 0, 1]),
+                IpAddr::from([8, 8, 8, 8]),
+                IpAddr::from([0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1]),
+                IpAddr::from([100, 64, 0, 7]),
+                IpAddr::from([192, 168, 50, 10]),
+            ],
+            47820,
+        );
+        assert_eq!(own, vec!["192.168.50.10:47820", "100.64.0.7:47820"]);
+        assert!(select_own_endpoints([IpAddr::from([100, 64, 0, 7])], 0).is_empty());
+
+        let mut list: Vec<String> = (1..=MAX_PEER_ADDRESSES)
+            .map(|i| format!("172.17.0.{i}:47820"))
+            .collect();
+        assert!(push_address(&mut list, "100.64.0.7:47820".into(), false));
+        assert_eq!(list.len(), MAX_PEER_ADDRESSES);
+        assert!(list.contains(&"100.64.0.7:47820".to_owned()));
+        assert!(!push_address(&mut list, "172.17.0.99:47820".into(), false));
+
+        // Fresh direct advertisements must evict stale VPN addresses instead of
+        // being dropped behind them.
+        let mut devices = Devices::default();
+        let stale: Vec<String> = (1..=4)
+            .map(|i| format!("192.168.50.{i}:47820"))
+            .chain((1..=4).map(|i| format!("100.64.0.{i}:47820")))
+            .collect();
+        assert!(devices.saw_with_addresses("mac", "MacBook", None, &stale));
+        assert!(devices.add_addresses("mac", &["100.100.9.9:47820".into()]));
+        let saved = &devices.known["mac"].addresses;
+        assert_eq!(saved.len(), MAX_PEER_ADDRESSES);
+        assert!(saved.contains(&"100.100.9.9:47820".to_owned()));
+        assert!(!saved.contains(&"100.64.0.4:47820".to_owned()));
+
+        // Interleaving keeps the most recent working address first and tries
+        // Tailscale right after a dead LAN address instead of after all LAN IPs.
+        let ordered = order_dial_endpoints(vec![
+            "192.168.50.10:47820".parse().unwrap(),
+            "192.168.50.11:47820".parse().unwrap(),
+            "192.168.50.12:47820".parse().unwrap(),
+            "100.64.0.7:47820".parse().unwrap(),
+        ]);
+        assert_eq!(
+            ordered,
+            vec![
+                "192.168.50.10:47820".parse::<SocketAddr>().unwrap(),
+                "100.64.0.7:47820".parse().unwrap(),
+                "192.168.50.11:47820".parse().unwrap(),
+                "192.168.50.12:47820".parse().unwrap(),
+            ]
+        );
+        // When Tailscale was the last working address, it stays first.
+        let vpn_first = order_dial_endpoints(vec![
+            "100.64.0.7:47820".parse().unwrap(),
+            "192.168.50.10:47820".parse().unwrap(),
+        ]);
+        assert_eq!(
+            vpn_first[0],
+            "100.64.0.7:47820".parse::<SocketAddr>().unwrap()
+        );
+
+        assert!(is_virtual_interface_name("docker0"));
+        assert!(is_virtual_interface_name("vEthernet (WSL)"));
+        assert!(!is_virtual_interface_name("en0"));
+        assert!(!is_virtual_interface_name("utun4"));
     }
 }

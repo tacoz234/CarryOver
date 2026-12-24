@@ -12,7 +12,7 @@ Each update is checked before it's used:
 - **Matching.** The downloaded program must match the size and SHA-256 listed in the signed manifest.
 - **Newer.** Only versions newer than the running one are installed, so an old release can't be replayed to downgrade.
 
-Pairing codes and settings stay on each device. Mac app-bundle updates sign an isolated staging copy, atomically swap its executable, and verify the installed signature. If verification fails, the previous executable is restored. Resources, bundle identity and the existing Info.plist stay unchanged; the in-app version reports the updated program, while Finder's version changes when installing a new disk image. Bare-binary Mac installs keep their existing atomic update path.
+Pairing codes and settings stay on each device. After 0.4.4, Mac app-bundle updates download the whole app, zipped as `carryover-macos-<arch>-app.zip`, signed with the Developer ID and notarized. It's unpacked beside the installed app and checked: same bundle identifier, a valid signature, and signed by team A6GZ8F6PF5. Then the two apps are swapped in one step. If the swapped-in app fails verification, the old one is swapped back. Copies up to 0.4.4 still take the bare `carryover-macos-<arch>` program, swap in the executable and re-sign the app ad hoc, so they reach the Developer ID signature one release later. Bare-binary Mac installs keep their existing atomic update path.
 
 Version 0.4.0 can also repair the bundle signature on startup after an older development build performed an executable-only update. If macOS refuses to open that damaged development bundle before startup runs, reinstall it from the current disk image. Public 0.3.2 Mac downloads were bare binaries, so they do not need this migration.
 
@@ -20,7 +20,7 @@ The iPhone app can't update itself. iOS only allows that through the App Store o
 
 ## Publishing a release
 
-On the Mac that holds the release key:
+On the Mac that holds the release key and the Developer ID signing identity ("Developer ID Application: Steven Determan (A6GZ8F6PF5)" in the login keychain, plus the `carryover-notary` notarytool profile):
 
 1. Bump `version` in `desktop/Cargo.toml`.
 2. Run:
@@ -31,7 +31,7 @@ On the Mac that holds the release key:
 
    `DIR` holds the Linux files built by `desktop/scripts/package-linux.sh` on Linux: `Carryover-Linux-x86_64.tar.gz`, `Carryover-Linux-SHA256SUMS.txt`, `Carryover-Linux-Source.tar.gz` and `carryover-linux-x86_64`. They're attached to the release but kept out of the signed manifest, since Linux updates are manual.
 
-This builds the Mac and Windows programs and their installers (`Carryover-Setup.exe` and `Carryover-Mac.dmg`), writes and signs `manifest.json`, and publishes them as a release on [tacoz234/CarryOver](https://github.com/tacoz234/CarryOver/releases). Releases before 0.3.2 updated from the old `tacoz234/copyblip-releases` repo.
+This builds the Mac and Windows programs and their installers (`Carryover-Setup.exe` and `Carryover-Mac.dmg`), signs and notarizes the Mac app and disk image (it stops if either isn't), writes and signs `manifest.json`, and publishes them as a release on [tacoz234/CarryOver](https://github.com/tacoz234/CarryOver/releases). Releases before 0.3.2 updated from the old `tacoz234/copyblip-releases` repo.
 
 `--stage DIR` builds and signs into a folder without publishing, for testing with `COPYBLIP_UPDATE_FEED=http://127.0.0.1:<port>` pointed at a local web server serving that folder.
 

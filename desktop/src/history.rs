@@ -12,8 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 pub const LIMIT: usize = 20;
+const HISTORY_BYTES: u64 = 256 * 1024 * 1024;
 /// Longest text shown on a card. The full text is copied.
 const PREVIEW_CHARS: usize = 400;
 /// Thumbnails are at most this many pixels on their long side.
@@ -37,15 +39,19 @@ struct Entry {
     /// Nil for images.
     #[serde(default)]
     text: Option<String>,
+    #[serde(skip)]
+    bytes: u64,
 }
 
 #[derive(Default)]
 pub struct History {
     entries: VecDeque<Entry>,
     /// Image bytes when not saving to disk.
-    images: HashMap<String, Vec<u8>>,
+    images: HashMap<String, Arc<[u8]>>,
     /// Thumbnails as data URLs, made once per image.
-    thumbnails: HashMap<String, String>,
+    thumbnails: HashMap<String, Option<String>>,
+    pending: HashMap<String, Arc<OnceLock<Option<String>>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     dir: Option<PathBuf>,
     /// Changes whenever the list does, so the window knows to redraw it.
     pub version: u64,
@@ -59,12 +65,25 @@ impl History {
             .and_then(|json| serde_json::from_slice(&json).ok())
             .unwrap_or_default();
         entries.retain(|entry| is_valid_clip_id(&entry.id));
-        Self {
+        let mut history = Self {
             entries,
             dir: Some(dir),
             version: 1,
             ..Self::default()
+        };
+        let dir = history.dir.as_ref().unwrap();
+        for entry in &mut history.entries {
+            entry.bytes = match &entry.text {
+                Some(text) => text.len() as u64,
+                None => std::fs::metadata(dir.join(format!("{}.png", entry.id)))
+                    .map_or(0, |metadata| metadata.len()),
+            };
         }
+        history.remove_strays();
+        if history.trim(HISTORY_BYTES) {
+            history.changed();
+        }
+        history
     }
 
     pub fn add(&mut self, direction: Direction, from: Option<String>, id: &str, content: &Content) {
@@ -81,20 +100,79 @@ impl History {
                 None
             }
         };
-        self.remove(id);
+        if let Some(index) = self.entries.iter().position(|entry| entry.id == id) {
+            self.entries.remove(index);
+            if text.is_some() {
+                self.forget_image(id);
+            } else {
+                self.pending.remove(id);
+                self.thumbnails.remove(id);
+            }
+        }
         self.entries.push_front(Entry {
+            bytes: match content {
+                Content::Text(text) => text.len() as u64,
+                Content::Image(png) => png.len() as u64,
+            },
             id: id.to_owned(),
             at: unix_now(),
             direction,
             from,
             text,
         });
-        while self.entries.len() > LIMIT {
-            if let Some(old) = self.entries.pop_back() {
-                self.forget_image(&old.id);
+        self.trim(HISTORY_BYTES);
+        self.changed();
+    }
+
+    /// Deletes saved images the list doesn't mention, and half-written lists,
+    /// as a crash can leave. Otherwise they'd stay on disk where nothing in
+    /// the window shows or removes them, even after Clear All.
+    fn remove_strays(&self) {
+        let Some(files) = self.dir.as_ref().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+            return;
+        };
+        for path in files.flatten().map(|file| file.path()) {
+            let half_written = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".history.json.") && name.ends_with(".tmp"));
+            let stray = half_written
+                || path.extension().is_some_and(|extension| extension == "png")
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|id| {
+                        is_valid_clip_id(id)
+                            && !self
+                                .entries
+                                .iter()
+                                .any(|entry| entry.id == id && entry.text.is_none())
+                    });
+            if stray {
+                let _ = std::fs::remove_file(path);
             }
         }
-        self.changed();
+    }
+
+    fn trim(&mut self, budget: u64) -> bool {
+        let mut remaining = budget;
+        let keep = self
+            .entries
+            .iter()
+            .take(LIMIT)
+            .take_while(|entry| {
+                if entry.bytes > remaining {
+                    return false;
+                }
+                remaining -= entry.bytes;
+                true
+            })
+            .count();
+        let removed = self.entries.split_off(keep);
+        for entry in &removed {
+            self.forget_image(&entry.id);
+        }
+        !removed.is_empty()
     }
 
     fn save_image(&mut self, id: &str, png: &[u8]) -> Result<()> {
@@ -105,7 +183,7 @@ impl History {
                 crate::config::write_private(&path, png)?;
             }
             None => {
-                self.images.insert(id.to_owned(), png.to_vec());
+                self.images.insert(id.to_owned(), Arc::from(png));
             }
         }
         Ok(())
@@ -113,6 +191,7 @@ impl History {
 
     fn forget_image(&mut self, id: &str) {
         self.images.remove(id);
+        self.pending.remove(id);
         self.thumbnails.remove(id);
         if let Some(path) = self.dir.as_ref().and_then(|dir| image_path(dir, id)) {
             let _ = std::fs::remove_file(path);
@@ -137,7 +216,7 @@ impl History {
     fn image(&self, id: &str) -> Option<Vec<u8>> {
         match &self.dir {
             Some(dir) => std::fs::read(image_path(dir, id)?).ok(),
-            None => self.images.get(id).cloned(),
+            None => self.images.get(id).map(|png| png.to_vec()),
         }
     }
 
@@ -153,6 +232,7 @@ impl History {
     pub fn clear(&mut self) {
         let ids: Vec<String> = self.entries.drain(..).map(|entry| entry.id).collect();
         ids.iter().for_each(|id| self.forget_image(id));
+        self.remove_strays();
         self.changed();
     }
 
@@ -161,7 +241,7 @@ impl History {
         if let Some(dir) = &self.dir {
             let result = private_dir(dir)
                 .and_then(|()| Ok(serde_json::to_vec(&self.entries)?))
-                .and_then(|json| crate::config::write_private(&dir.join("history.json"), &json));
+                .and_then(|json| crate::config::write_private_atomic(&dir.join("history.json"), &json));
             if let Err(error) = result {
                 eprintln!("couldn't save the history: {error:#}");
             }
@@ -169,9 +249,9 @@ impl History {
     }
 
     /// The list for the window, with text cut short and images as thumbnails.
-    pub fn to_json(&mut self) -> Value {
-        let entries = self.entries.clone();
-        let items: Vec<Value> = entries
+    pub fn to_json(&self) -> Value {
+        let items: Vec<Value> = self
+            .entries
             .iter()
             .map(|entry| {
                 let (preview, long) = match &entry.text {
@@ -182,11 +262,7 @@ impl History {
                     }
                     None => (None, false),
                 };
-                let thumbnail = entry
-                    .text
-                    .is_none()
-                    .then(|| self.thumbnail(&entry.id))
-                    .flatten();
+                let thumbnail = self.thumbnails.get(&entry.id);
                 json!({
                     "id": entry.id,
                     "at": entry.at,
@@ -201,13 +277,51 @@ impl History {
         Value::Array(items)
     }
 
-    fn thumbnail(&mut self, id: &str) -> Option<String> {
-        if let Some(cached) = self.thumbnails.get(id) {
-            return Some(cached.clone());
+    pub fn refresh_thumbnails(&mut self) {
+        self.pending.retain(|id, slot| {
+            let Some(result) = slot.get() else {
+                return true;
+            };
+            self.thumbnails.insert(id.clone(), result.clone());
+            self.version += 1;
+            false
+        });
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            return;
         }
-        let made = make_thumbnail(&self.image(id)?).ok()?;
-        self.thumbnails.insert(id.to_owned(), made.clone());
-        Some(made)
+        let mut jobs = Vec::new();
+        for entry in &self.entries {
+            let id = &entry.id;
+            if entry.text.is_some()
+                || self.thumbnails.contains_key(id)
+                || self.pending.contains_key(id)
+            {
+                continue;
+            }
+            let slot = self.pending.entry(id.clone()).or_default();
+            let path = self.dir.as_ref().map(|dir| dir.join(format!("{id}.png")));
+            jobs.push((Arc::downgrade(slot), path, self.images.get(id).cloned()));
+        }
+        if !jobs.is_empty() {
+            self.worker = Some(std::thread::spawn(move || {
+                for (slot, path, bytes) in jobs {
+                    let Some(slot) = slot.upgrade() else { continue };
+                    let result = match path {
+                        Some(path) => std::fs::File::open(path)
+                            .ok()
+                            .and_then(|file| make_thumbnail(std::io::BufReader::new(file)).ok()),
+                        None => {
+                            bytes.and_then(|png| make_thumbnail(std::io::Cursor::new(png)).ok())
+                        }
+                    };
+                    let _ = slot.set(result);
+                }
+            }));
+        }
     }
 }
 
@@ -227,8 +341,22 @@ fn private_dir(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-fn make_thumbnail(png: &[u8]) -> Result<String> {
-    let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)?;
+fn make_thumbnail(reader: impl std::io::BufRead + std::io::Seek) -> Result<String> {
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::with_format(reader, image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    let budget = 128 * 1024 * 1024;
+    limits.max_alloc = Some(budget);
+    limits.max_image_width = Some(32768);
+    limits.max_image_height = Some(32768);
+    reader.limits(limits);
+    let decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    anyhow::ensure!(
+        u64::from(width) * u64::from(height) <= budget / 4 && decoder.total_bytes() <= budget,
+        "thumbnail exceeds decode budget"
+    );
+    let image = image::DynamicImage::from_decoder(decoder)?;
     let small = if image.width().max(image.height()) > THUMBNAIL {
         image.thumbnail(THUMBNAIL, THUMBNAIL)
     } else {
@@ -269,6 +397,51 @@ mod tests {
         assert_eq!(items.len(), LIMIT);
         assert_eq!(items[0]["text"], format!("clip {}", LIMIT + 4));
         assert!(history.content("0").is_err());
+    }
+
+    #[test]
+    fn byte_budget_evicts_old_images_and_pending_thumbnails() {
+        let mut history = History::default();
+        let image = Content::Image(png(10, 10));
+        history.add(Direction::Sent, None, "a1", &image);
+        history.refresh_thumbnails();
+        history.add(Direction::Sent, None, "a2", &image);
+        let budget = history.entries[0].bytes;
+        assert!(history.trim(budget));
+        assert!(!history.images.contains_key("a1"));
+        assert!(!history.pending.contains_key("a1"));
+        history.worker.take().unwrap().join().unwrap();
+        history.refresh_thumbnails();
+        assert!(!history.thumbnails.contains_key("a1"));
+        assert_eq!(history.content("a2").unwrap(), image);
+        history.worker.take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn images_missing_from_the_list_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("copyblip-strays-{}", rand::random::<u64>()));
+        let mut history = History::open(dir.clone());
+        history.add(Direction::Sent, None, "a1", &Content::Image(png(4, 4)));
+        std::fs::write(dir.join("b2.png"), b"stray").unwrap();
+        std::fs::write(dir.join(".history.json.1.ab.tmp"), b"stray").unwrap();
+        std::fs::write(dir.join("Not a clip.png"), b"not ours").unwrap();
+        let mut history = History::open(dir.clone());
+        assert!(dir.join("a1.png").exists());
+        assert!(!dir.join("b2.png").exists());
+        assert!(!dir.join(".history.json.1.ab.tmp").exists());
+        assert!(dir.join("Not a clip.png").exists());
+
+        std::fs::write(dir.join("c3.png"), b"stray").unwrap();
+        history.clear();
+        assert!(!dir.join("a1.png").exists());
+        assert!(!dir.join("c3.png").exists());
+
+        // A damaged list doesn't leave its images behind either.
+        history.add(Direction::Sent, None, "d4", &Content::Image(png(4, 4)));
+        std::fs::write(dir.join("history.json"), b"[{").unwrap();
+        History::open(dir.clone());
+        assert!(!dir.join("d4.png").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -315,6 +488,10 @@ mod tests {
             "abc",
             &Content::Image(big.clone()),
         );
+        history.refresh_thumbnails();
+        assert!(history.to_json()[0]["thumbnail"].is_null());
+        history.worker.take().unwrap().join().unwrap();
+        history.refresh_thumbnails();
         let items = history.to_json();
         assert!(
             items[0]["thumbnail"]

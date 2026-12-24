@@ -44,6 +44,8 @@ If you chose **Don't Allow**, turn on **Local Network** under **Settings › App
 - **iPhone to computer:** copy, open Carryover, then paste on the computer.
 - **Computer to iPhone:** copy on the computer, open Carryover, then paste on the iPhone.
 
+While Carryover stays open on the iPhone, new copies from your computers arrive on their own. It stops when you leave the app.
+
 The iPhone and computer need to be on the same Wi-Fi, with Carryover running on the computer.
 
 If something didn't sync, the main screen has buttons to send or get manually. The send button is iOS's own paste button, so it never shows the paste prompt.

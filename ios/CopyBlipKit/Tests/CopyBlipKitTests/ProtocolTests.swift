@@ -81,6 +81,37 @@ private func body(_ frame: Data) throws -> Data {
     #expect(throws: ProtocolError.authenticationFailed) { try responder.open(frame) }
 }
 
+@Test func binaryControlMessagesMatchDesktop() throws {
+    let fixtures: [(String, Message)] = [
+        (#"{"t":"hello","device":"a","name":"Mac","binary":true}"#, .hello(device: "a", name: "Mac", binary: true)),
+        (#"{"t":"blob","id":"a","size":104857600}"#, .blob(id: "a", size: maxImage)),
+        (#"{"t":"ack","id":"a"}"#, .ack(id: "a")),
+        (#"{"t":"failed","id":"a"}"#, .failed(id: "a")),
+        (#"{"t":"empty"}"#, .empty)
+    ]
+    for (json, message) in fixtures {
+        #expect(try JSONDecoder().decode(Message.self, from: Data(json.utf8)) == message)
+        #expect(try JSONDecoder().decode(Message.self, from: JSONEncoder().encode(message)) == message)
+    }
+    for size in [-1, 0, maxImage + 1] {
+        let encoded = try JSONEncoder().encode(Message.blob(id: "a", size: size))
+        #expect(throws: ProtocolError.badFrameLength(size)) { try JSONDecoder().decode(Message.self, from: encoded) }
+    }
+}
+
+@Test func binaryChunksShareTheMessageCounter() throws {
+    var (sender, _, _, receiver) = try session()
+    let header = Message.blob(id: "a", size: 262145)
+    #expect(try receiver.open(body(sender.seal(header))) == header)
+    for bytes in [Data(repeating: 255, count: 262144), Data([0])] {
+        let frame = try body(sender.sealBytes(bytes))
+        #expect(frame.count == bytes.count + 16)
+        #expect(try receiver.openBytes(frame) == bytes)
+        #expect(throws: ProtocolError.authenticationFailed) { try receiver.openBytes(frame) }
+    }
+    #expect(try receiver.open(body(sender.seal(.ping))) == .ping)
+}
+
 @Test func ownFramesCannotBeReflected() throws {
     var (initiator, initiatorOpener, _, _) = try session()
     let frame = try body(initiator.seal(.ping))

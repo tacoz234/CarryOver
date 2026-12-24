@@ -96,13 +96,18 @@ private func phone(found: [NWEndpoint] = [], remembered: [Address] = []) -> Sync
     let cases: [(Message, Bool)] = [
         (.clip(id: "ab", text: "hello"), true),
         (.clip(id: "ab", text: String(repeating: "a", count: maxText + 1)), false),
-        (.image(id: "ab", png: Data(count: maxImage + 1)), false),
+        (.image(id: "ab", png: Data(count: legacyMaxImage + 1)), false),
         (.clip(id: "ab", text: "carryover://join?code=00"), false),
     ]
     for (reply, accepted) in cases {
         let desktop = try await FakeDesktop(group: group, replies: [desktopHello, reply])
-        let (received, _, _) = try await phone(found: [desktop.endpoint]).latest()
-        #expect((received != nil) == accepted)
+        let client = phone(found: [desktop.endpoint])
+        if accepted {
+            let (received, _, _) = try await client.latest()
+            #expect(received != nil)
+        } else {
+            await #expect(throws: SyncError.self) { try await client.latest() }
+        }
     }
 }
 
@@ -127,11 +132,11 @@ private func phone(found: [NWEndpoint] = [], remembered: [Address] = []) -> Sync
     await #expect(throws: SyncError.unreachable) { try await phone(found: [unnamed.endpoint]).connect() }
 }
 
-/// A computer that stops reading, before or after the clip, holds a send
-/// until it's cancelled, and the send then fails rather than counting it.
+/// A computer that stops responding, before or after reading the clip, holds
+/// a send only until it's cancelled, and the send then fails.
 @Test(arguments: [Content.text("hello"), .image(Data(count: maxImage))])
 func aStalledSendGivesUpWhenCancelled(content: Content) async throws {
-    let stuck = try await FakeDesktop(group: group, replies: [desktopHello], hangsUp: false)
+    let stuck = try await FakeDesktop(group: group, replies: [.hello(device: "desktop-1", name: "Mac", binary: true)], hangsUp: false)
     let client = phone(found: [stuck.endpoint])
     let sending = Task { try await client.send(content) }
     try await Task.sleep(for: .seconds(1))
@@ -140,12 +145,6 @@ func aStalledSendGivesUpWhenCancelled(content: Content) async throws {
     let result = await sending.result
     #expect(ContinuousClock.now - cancelled < .seconds(2))
     #expect(throws: (any Error).self) { try result.get() }
-}
-
-@Test func sendingWaitsForTheComputerToHangUp() async throws {
-    let desktop = try await FakeDesktop(group: group, replies: [desktopHello])
-    let (sent, _) = try await phone(found: [desktop.endpoint]).send(.text("hello"))
-    #expect(sent.to == ["Mac"])
 }
 
 @Test func outOfRangeLastSeenNeverTraps() throws {

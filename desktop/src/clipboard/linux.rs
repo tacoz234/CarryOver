@@ -1,10 +1,58 @@
 //! Clipboard access through the desktop's selection tools. They keep owning
 //! received clips after a short-lived `copyblip clip` process exits.
 use super::{Clipboard, Content};
-use anyhow::{Context, Result, ensure};
-use std::io::Write;
+use crate::protocol::MAX_IMAGE;
+use anyhow::{Context, Result, bail, ensure};
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+/// How long the app that owns the clipboard has to say what formats it has,
+/// and then to hand over its contents. Both tools wait for it forever, and
+/// syncing in either direction waits for them.
+const FORMATS_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTENTS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runs `command` and returns what it printed, or None if it failed. Ends it
+/// after `timeout`, or once it has printed more than `limit` bytes, in which
+/// case the result is one byte over, so the caller can tell.
+fn output(mut command: Command, timeout: Duration, limit: usize) -> Result<Option<Vec<u8>>> {
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().context("no output to read")?;
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let read = stdout.take(limit as u64 + 1).read_to_end(&mut bytes);
+        let _ = sender.send(read.map(|_| bytes));
+    });
+    let result = (|| {
+        let bytes = receiver
+            .recv_timeout(timeout)
+            .context("the app that owns the clipboard isn't answering")??;
+        if bytes.len() > limit {
+            return Ok(Some(bytes));
+        }
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status.success().then_some(bytes));
+            }
+            if Instant::now() >= deadline {
+                bail!("the clipboard tool didn't finish");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    })();
+    // Does nothing if it already ended.
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
 
 #[derive(Clone, Copy)]
 enum Backend {
@@ -78,36 +126,27 @@ impl LinuxClipboard {
     }
 
     fn read_selection(&self) -> Result<Option<Content>> {
-        let targets = self
-            .reader("TARGETS")
-            .output()
+        let targets = output(self.reader("TARGETS"), FORMATS_TIMEOUT, 1024 * 1024)
             .context("couldn't query clipboard formats")?;
         // An empty selection has no owner, which both tools report as failure.
-        if !targets.status.success() {
+        let Some(targets) = targets else {
             return Ok(None);
-        }
-        let targets = String::from_utf8_lossy(&targets.stdout);
+        };
+        let targets = String::from_utf8_lossy(&targets);
         let Some((target, text)) = preferred_target(&targets) else {
             return Ok(None);
         };
-        let output = self
-            .reader(target)
-            .output()
-            .context("couldn't read clipboard")?;
-        ensure!(
-            output.status.success(),
-            "clipboard owner couldn't provide {target}"
-        );
+        let bytes = output(self.reader(target), CONTENTS_TIMEOUT, MAX_IMAGE)
+            .context("couldn't read clipboard")?
+            .with_context(|| format!("clipboard owner couldn't provide {target}"))?;
         Ok(Some(
             if target == "STRING" && matches!(self.backend, Backend::X11) {
                 // ICCCM STRING is Latin-1, unlike UTF8_STRING and MIME text.
-                Content::Text(output.stdout.into_iter().map(char::from).collect())
+                Content::Text(bytes.into_iter().map(char::from).collect())
             } else if text {
-                Content::Text(
-                    String::from_utf8(output.stdout).context("clipboard text isn't UTF-8")?,
-                )
+                Content::Text(String::from_utf8(bytes).context("clipboard text isn't UTF-8")?)
             } else {
-                Content::Image(output.stdout)
+                Content::Image(bytes)
             },
         ))
     }
@@ -140,6 +179,10 @@ fn preferred_target(targets: &str) -> Option<(&str, bool)> {
 }
 
 impl Clipboard for LinuxClipboard {
+    fn delayed_ownership(&self) -> bool {
+        true
+    }
+
     fn change_token(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         if let Ok(content) = self.read_selection() {
@@ -230,6 +273,26 @@ mod tests {
                 None
             );
         }
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn clipboard_tools_that_hang_or_flood_are_ended() {
+        let second = Duration::from_secs(1);
+        let run = |script: &str, timeout| output(shell(script), timeout, 8);
+        assert_eq!(run("printf hi", second * 5).unwrap().unwrap(), b"hi");
+        assert_eq!(run("printf hi; exit 1", second * 5).unwrap(), None);
+        let started = Instant::now();
+        // Hangs before printing, and after closing its output.
+        assert!(run("exec sleep 30", second / 5).is_err());
+        assert!(run("exec >&-; exec sleep 30", second / 5).is_err());
+        assert_eq!(run("exec yes", second * 5).unwrap().unwrap().len(), 9);
+        assert!(started.elapsed() < second * 5);
     }
 
     // Run under an isolated X server: xvfb-run cargo test --lib -- --ignored.

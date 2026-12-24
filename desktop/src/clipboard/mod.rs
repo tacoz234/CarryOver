@@ -51,6 +51,13 @@ impl Content {
 }
 
 pub trait Clipboard: Send + Sync {
+    fn delayed_ownership(&self) -> bool {
+        false
+    }
+    fn wait_for_change(&self, timeout: std::time::Duration) {
+        std::thread::sleep(timeout);
+    }
+
     /// Value that changes with the clipboard. On macOS this must not read its
     /// contents, because a read triggers the privacy alert.
     fn change_token(&self) -> u64;

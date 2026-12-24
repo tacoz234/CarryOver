@@ -112,7 +112,11 @@ public struct Origin: Codable, Equatable, Sendable {
 
 public enum Message: Equatable, Sendable {
     /// Each side lists the other devices it knows about.
-    case hello(device: String, name: String, devices: [Presence] = [])
+    case hello(device: String, name: String, devices: [Presence] = [], binary: Bool = false)
+    case blob(id: String, size: Int, from: Origin? = nil)
+    case ack(id: String)
+    case failed(id: String)
+    case empty
     /// `from` is who copied it. Versions before 0.4.2 leave it out.
     case clip(id: String, text: String, from: Origin? = nil)
     case image(id: String, png: Data, from: Origin? = nil)
@@ -146,7 +150,7 @@ public enum Content: Equatable, Sendable {
 }
 
 extension Message: Codable {
-    private enum Keys: String, CodingKey { case t, device, name, id, text, png, devices, from }
+    private enum Keys: String, CodingKey { case t, device, name, id, text, png, devices, binary, size, from }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -156,8 +160,16 @@ extension Message: Codable {
                 device: try c.decode(String.self, forKey: .device),
                 name: try c.decode(String.self, forKey: .name),
                 // Older computers leave it out.
-                devices: try c.decodeIfPresent([Presence].self, forKey: .devices) ?? []
+                devices: try c.decodeIfPresent([Presence].self, forKey: .devices) ?? [],
+                binary: try c.decodeIfPresent(Bool.self, forKey: .binary) ?? false
             )
+        case "blob":
+            let size = try c.decode(Int.self, forKey: .size)
+            guard (1...maxImage).contains(size) else { throw ProtocolError.badFrameLength(size) }
+            self = .blob(id: try c.decode(String.self, forKey: .id), size: size, from: Self.origin(c))
+        case "ack": self = .ack(id: try c.decode(String.self, forKey: .id))
+        case "failed": self = .failed(id: try c.decode(String.self, forKey: .id))
+        case "empty": self = .empty
         case "clip":
             self = .clip(id: try c.decode(String.self, forKey: .id), text: try c.decode(String.self, forKey: .text), from: Self.origin(c))
         case "image":
@@ -178,7 +190,17 @@ extension Message: Codable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: Keys.self)
         switch self {
-        case let .hello(device, name, devices):
+        case let .blob(id, size, from):
+            try c.encodeIfPresent(from, forKey: .from)
+            try c.encode("blob", forKey: .t)
+            try c.encode(id, forKey: .id)
+            try c.encode(size, forKey: .size)
+        case let .ack(id), let .failed(id):
+            try c.encode(self == .ack(id: id) ? "ack" : "failed", forKey: .t)
+            try c.encode(id, forKey: .id)
+        case .empty: try c.encode("empty", forKey: .t)
+        case let .hello(device, name, devices, binary):
+            if binary { try c.encode(true, forKey: .binary) }
             try c.encode("hello", forKey: .t)
             try c.encode(device, forKey: .device)
             try c.encode(name, forKey: .name)
@@ -280,15 +302,17 @@ public enum Handshake {
     }
 }
 
-/// Matches the desktop's limits. Leaves room for maxImage in base64, and
+/// Matches the desktop's limits. Leaves room for legacyMaxImage in base64, and
 /// maxText after JSON escaping, which can grow text up to sixfold.
 public let maxFrame = 24 * 1024 * 1024
 /// Limit for the first frame, the peer's hello, which arrives before the peer
 /// has proven it holds the group key. Matches the desktop.
 public let maxHelloFrame = 256 * 1024
 public let maxText = 1024 * 1024
-public let maxImage = 16 * 1024 * 1024
-private let tagLength = 16
+public let maxImage = 100 * 1024 * 1024
+let legacyMaxImage = 16 * 1024 * 1024
+let chunkSize = 262144
+let tagLength = 16
 
 private func nonce(_ counter: UInt64) -> ChaChaPoly.Nonce {
     var bytes = Data(count: 4)
@@ -302,10 +326,14 @@ public struct Sealer: Sendable {
 
     /// Returns the length-prefixed frame ready to write.
     public mutating func seal(_ message: Message) throws -> Data {
-        let box = try ChaChaPoly.seal(JSONEncoder().encode(message), using: key, nonce: nonce(counter))
+        try sealBytes(JSONEncoder().encode(message))
+    }
+
+    mutating func sealBytes(_ bytes: Data) throws -> Data {
+        guard bytes.count <= maxFrame - tagLength else { throw ProtocolError.badFrameLength(bytes.count + tagLength) }
+        let box = try ChaChaPoly.seal(bytes, using: key, nonce: nonce(counter))
         counter += 1
         let sealed = box.ciphertext + box.tag
-        guard sealed.count <= maxFrame else { throw ProtocolError.badFrameLength(sealed.count) }
         var frame = Data()
         withUnsafeBytes(of: UInt32(sealed.count).bigEndian) { frame.append(contentsOf: $0) }
         return frame + sealed
@@ -325,6 +353,10 @@ public struct Opener: Sendable {
     }
 
     public mutating func open(_ sealed: Data) throws -> Message {
+        try JSONDecoder().decode(Message.self, from: openBytes(sealed))
+    }
+
+    mutating func openBytes(_ sealed: Data) throws -> Data {
         let box: ChaChaPoly.SealedBox
         do {
             box = try ChaChaPoly.SealedBox(
@@ -339,7 +371,7 @@ public struct Opener: Sendable {
             throw ProtocolError.authenticationFailed
         }
         counter += 1
-        return try JSONDecoder().decode(Message.self, from: plaintext)
+        return plaintext
     }
 }
 

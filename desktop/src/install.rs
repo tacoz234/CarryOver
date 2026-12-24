@@ -37,7 +37,7 @@ pub fn needed() -> bool {
         // scripts/install-mac-agent.sh, should move to this one.
         match (autostart::plist(), std::env::current_exe()) {
             (Ok(plist), Ok(current)) => std::fs::read_to_string(plist)
-                .is_ok_and(|text| !text.contains(&*current.to_string_lossy())),
+                .is_ok_and(|text| !text.contains(&autostart::escape(&current.to_string_lossy()))),
             _ => false,
         }
     }
@@ -228,16 +228,17 @@ fn kill_others() {
 #[cfg(windows)]
 fn kill_image(image: &str) {
     let filter = format!("PID ne {}", std::process::id());
-    let _ = hidden("taskkill.exe")
+    let _ = hidden(r"System32\taskkill.exe")
         .args(["/f", "/im", image, "/fi", &filter])
         .status();
 }
 
+/// A program that comes with Windows, by its path below the Windows folder.
 #[cfg(windows)]
 fn hidden(program: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut command = std::process::Command::new(program);
+    let mut command = std::process::Command::new(crate::webview2::system_program(program));
     command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -255,7 +256,7 @@ fn shortcut_path() -> Result<PathBuf> {
 /// objects. Paths go through the environment, so quotes in them are safe.
 #[cfg(windows)]
 fn shortcut(program: &Path) -> Result<()> {
-    let status = hidden("powershell.exe")
+    let status = hidden(r"System32\WindowsPowerShell\v1.0\powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -466,17 +467,30 @@ fn applications_target() -> Result<PathBuf> {
 pub fn move_to_applications_in(dir: &Path) -> Result<()> {
     let bundle = bundle().context("Carryover isn't running from an app")?;
     let target = applications_target()?;
-    stop_running_in(dir);
-    if target.exists() {
-        std::fs::remove_dir_all(&target)
-            .context("couldn't replace the Carryover already in Applications")?;
-    }
+    // Copied beside the target first, so a copy that fails, as on a full
+    // disk, doesn't cost the Carryover that's already there.
+    let staged = target.with_file_name(format!(".Carryover-new-{}.app", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staged);
     let copied = std::process::Command::new("ditto")
         .arg(&bundle)
-        .arg(&target)
-        .status()?
-        .success();
-    anyhow::ensure!(copied, "couldn't copy Carryover to Applications");
+        .arg(&staged)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !copied {
+        let _ = std::fs::remove_dir_all(&staged);
+        anyhow::bail!("couldn't copy Carryover to Applications");
+    }
+    stop_running_in(dir);
+    let replaced = (|| {
+        if target.exists() {
+            std::fs::remove_dir_all(&target)?;
+        }
+        std::fs::rename(&staged, &target)
+    })();
+    if let Err(error) = replaced {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(error).context("couldn't replace the Carryover already in Applications");
+    }
     // It was already opened once, from the download, so the copy shouldn't
     // ask again.
     let _ = std::process::Command::new("xattr")
@@ -515,7 +529,11 @@ pub fn uninstall_in(dir: &Path) -> Result<()> {
     // message shows. Raw, since cmd.exe doesn't read the escaping Rust gives
     // arguments.
     let folder = folder.display();
-    hidden("cmd.exe")
+    let system = crate::webview2::system_program("System32");
+    hidden(r"System32\cmd.exe")
+        // cmd.exe looks for ping in its current folder first, and couldn't
+        // remove the install folder while it's in it.
+        .current_dir(system)
         .raw_arg(format!(
             "/c for /l %i in (1,1,30) do (ping -n 2 127.0.0.1 >nul & rmdir /s /q \"{folder}\" 2>nul & if not exist \"{folder}\" exit)"
         ))

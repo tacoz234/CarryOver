@@ -52,6 +52,73 @@ fn settle() {
 }
 
 #[test]
+fn negotiated_peer_gets_empty_failure_ack_and_lossless_chunks() {
+    let desktop = node("desktop", KEY);
+    let mut stream = TcpStream::connect(desktop.address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let (mut sender, mut receiver) = handshake(&mut stream, &KEY, Role::Initiator).unwrap();
+    sender
+        .send(
+            &mut stream,
+            &Message::Hello {
+                device: "mobile".into(),
+                name: "mobile".into(),
+                port: None,
+                addresses: vec![],
+                devices: vec![],
+                binary: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        receiver.recv(&mut stream).unwrap(),
+        Message::Hello { binary: true, .. }
+    ));
+    sender.send(&mut stream, &Message::Latest).unwrap();
+    assert_eq!(next(&mut receiver, &mut stream).unwrap(), Message::Empty);
+    let id = String::from("af");
+    let clip = Message::Clip {
+        from: None,
+        id: "ab".into(),
+        text: "hello".into(),
+    };
+    desktop.hub.set_paused(true);
+    sender.send(&mut stream, &clip).unwrap();
+    assert_eq!(
+        next(&mut receiver, &mut stream).unwrap(),
+        Message::Failed { id: "ab".into() }
+    );
+    desktop.hub.set_paused(false);
+    sender.send(&mut stream, &clip).unwrap();
+    assert_eq!(
+        next(&mut receiver, &mut stream).unwrap(),
+        Message::Ack { id: "ab".into() }
+    );
+    assert_eq!(desktop.clipboard.current().as_deref(), Some("hello"));
+    let image = Message::Image {
+        from: None,
+        id: id.clone(),
+        png: vec![137; 262_151],
+    };
+    sender.send_clip(&mut stream, &image, true).unwrap();
+    assert_eq!(
+        next(&mut receiver, &mut stream).unwrap(),
+        Message::Ack { id: id.clone() }
+    );
+    sender.send(&mut stream, &Message::Latest).unwrap();
+    let Message::Blob { id: got, size, .. } = next(&mut receiver, &mut stream).unwrap() else {
+        panic!()
+    };
+    assert_eq!(got, id);
+    assert_eq!(
+        receiver.receive_blob(&mut stream, size).unwrap(),
+        vec![137; 262_151]
+    );
+}
+
+#[test]
 fn dialing_skips_addresses_that_are_not_in_the_group() {
     // As when an invite lists an address that, on this network, is this
     // computer or a computer in another group.
@@ -179,8 +246,11 @@ fn phone(
         .unwrap();
     let (mut sealer, mut opener) = handshake(&mut stream, &KEY, Role::Initiator).unwrap();
     let hello = Message::Hello {
+        binary: false,
         device: "phone".into(),
         name: "phone".into(),
+        port: None,
+        addresses: Vec::new(),
         devices: Vec::new(),
     };
     sealer.send(&mut stream, &hello).unwrap();
@@ -246,8 +316,11 @@ fn the_hello_tells_a_phone_who_is_online() {
     let mut stream = TcpStream::connect(b.address).unwrap();
     let (mut sealer, mut opener) = handshake(&mut stream, &KEY, Role::Initiator).unwrap();
     let hello = Message::Hello {
+        binary: false,
         device: "phone".into(),
         name: "phone".into(),
+        port: None,
+        addresses: Vec::new(),
         devices: Vec::new(),
     };
     sealer.send(&mut stream, &hello).unwrap();
@@ -444,20 +517,408 @@ fn joined_invite_connects_without_discovery() {
     use copyblip::config::Config;
     // Bind a real LAN interface so this exercises the same private-address
     // invite parser as setup. Neither hub starts a discovery daemon.
-    let Some(ip) = if_addrs::get_if_addrs().unwrap().into_iter().find_map(|interface| {
-        match interface.ip() {
+    let Some(ip) = if_addrs::get_if_addrs()
+        .unwrap()
+        .into_iter()
+        .find_map(|interface| match interface.ip() {
             std::net::IpAddr::V4(ip) if ip.is_private() && !ip.is_loopback() => Some(ip),
             _ => None,
-        }
-    }) else { return };
+        })
+    else {
+        return;
+    };
     let listener = TcpListener::bind((ip, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     let server_clipboard = Arc::new(MemoryClipboard::default());
-    let server = Hub::new(KEY, "existing".into(), "Existing Mac".into(), server_clipboard);
+    let server = Hub::new(
+        KEY,
+        "existing".into(),
+        "Existing Mac".into(),
+        server_clipboard,
+    );
     server.serve(listener);
     let invite = format!("carryover://join?code={}&peer={address}", hex::encode(KEY));
     let config = Config::from_invite(&invite).unwrap();
-    let joined = Hub::new(config.key().unwrap(), config.device, "Joined Mac".into(), Arc::new(MemoryClipboard::default()));
+    let joined = Hub::new(
+        config.key().unwrap(),
+        config.device,
+        "Joined Mac".into(),
+        Arc::new(MemoryClipboard::default()),
+    );
     joined.dial(Arc::new(Mutex::new(config.pairing_addresses)));
-    wait_for("direct invite connection", || server.peer_count() == 1 && joined.peer_count() == 1);
+    wait_for("direct invite connection", || {
+        server.peer_count() == 1 && joined.peer_count() == 1
+    });
+}
+
+#[test]
+fn interrupted_blob_recovers_without_applying_partial_image_or_acking() {
+    let receiver_node = node("receiver", KEY);
+    receiver_node.clipboard.copy("existing-before-drop");
+    let history_len = || {
+        receiver_node
+            .hub
+            .history
+            .lock()
+            .unwrap()
+            .to_json()
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    // Let the watcher record the local copy first, so the baseline is stable.
+    wait_for("local copy recorded", || history_len() == 1);
+    let mut stream = TcpStream::connect(receiver_node.address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (mut sender, mut receiver) = handshake(&mut stream, &KEY, Role::Initiator).unwrap();
+    sender
+        .send(
+            &mut stream,
+            &Message::Hello {
+                device: "sender".into(),
+                name: "sender".into(),
+                port: None,
+                addresses: vec![],
+                devices: vec![],
+                binary: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        receiver.recv(&mut stream).unwrap(),
+        Message::Hello { binary: true, .. }
+    ));
+    wait_for("peer registered", || receiver_node.hub.peer_count() == 1);
+
+    // Stream only the first half of a 1 MiB binary image blob, then drop the socket mid-stream.
+    let mut encoded = Vec::new();
+    sender
+        .send_clip(
+            &mut encoded,
+            &Message::Image {
+                from: None,
+                id: "deadbeef01".into(),
+                png: vec![0xAB; 1024 * 1024],
+            },
+            true,
+        )
+        .unwrap();
+    use std::io::Write;
+    stream.write_all(&encoded[..encoded.len() / 2]).unwrap();
+    stream.flush().unwrap();
+    // Half-close so the receiver hits EOF mid-blob, then read until it hangs up:
+    // the interrupted image must never be acknowledged.
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    loop {
+        match receiver.recv(&mut stream) {
+            Ok(Message::Ack { id }) => {
+                assert_ne!(id, "deadbeef01", "interrupted image was acknowledged")
+            }
+            Ok(_) => continue,
+            Err(error) => {
+                let hung_up = error
+                    .chain()
+                    .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .any(|io| {
+                        matches!(
+                            io.kind(),
+                            std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::BrokenPipe
+                        )
+                    });
+                assert!(hung_up, "receiver didn't hang up: {error:#}");
+                break;
+            }
+        }
+    }
+    drop(stream);
+
+    // Give the receiver's read_loop a moment to hit EOF and clean up the broken connection.
+    wait_for("disconnected peer cleanup", || {
+        receiver_node.hub.peer_count() == 0
+    });
+    assert_eq!(
+        receiver_node.clipboard.current().as_deref(),
+        Some("existing-before-drop")
+    );
+    assert_eq!(history_len(), 1, "interrupted image must not enter history");
+
+    // Confirm receiver still accepts subsequent valid transfers on a fresh connection.
+    let mut stream2 = TcpStream::connect(receiver_node.address).unwrap();
+    stream2
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (mut sender2, mut receiver2) = handshake(&mut stream2, &KEY, Role::Initiator).unwrap();
+    sender2
+        .send(
+            &mut stream2,
+            &Message::Hello {
+                device: "sender2".into(),
+                name: "sender2".into(),
+                port: None,
+                addresses: vec![],
+                devices: vec![],
+                binary: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        receiver2.recv(&mut stream2).unwrap(),
+        Message::Hello { .. }
+    ));
+    sender2
+        .send(
+            &mut stream2,
+            &Message::Clip {
+                from: None,
+                id: "deadbeef02".into(),
+                text: "recovered-after-interrupt".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        next(&mut receiver2, &mut stream2).unwrap(),
+        Message::Ack {
+            id: "deadbeef02".into()
+        }
+    );
+    wait_for_clip(&receiver_node, "recovered-after-interrupt");
+}
+
+#[test]
+fn remembered_peer_addresses_reconnect_without_discovery() {
+    let Some(ip) = if_addrs::get_if_addrs()
+        .unwrap()
+        .into_iter()
+        .find_map(|interface| match interface.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_private() && !ip.is_loopback() => Some(ip),
+            _ => None,
+        })
+    else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "copyblip-remembered-{}",
+        hex::encode(rand::random::<[u8; 8]>())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let devices_file = dir.join("devices.json");
+
+    let listener = TcpListener::bind((ip, 0)).unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let server_clip = Arc::new(MemoryClipboard::default());
+    // Name includes a space so this test exercises saved numeric endpoints
+    // exclusively without triggering any `.local` DNS lookup on the host.
+    let server = Hub::new(
+        KEY,
+        "mac-mini".into(),
+        "Test Mac Mini".into(),
+        server_clip.clone(),
+    );
+    server.serve(listener);
+    server.watch_clipboard();
+
+    // First session learns the server's address through a direct connection.
+    let first = Hub::new(
+        KEY,
+        "linux".into(),
+        "Test Linux".into(),
+        Arc::new(MemoryClipboard::default()),
+    );
+    first.remember_devices(devices_file.clone());
+    let initial = Arc::new(Mutex::new(vec![server_addr.to_string()]));
+    first.dial(initial.clone());
+    wait_for("initial connection", || {
+        first.is_connected("mac-mini") && server.is_connected("linux")
+    });
+    initial.lock().unwrap().clear();
+
+    // Simulate a restart reusing the same device ID with no pairing_addresses
+    // and no mDNS—only devices.json.
+    let restarted_clip = Arc::new(MemoryClipboard::default());
+    let restarted = Hub::new(
+        KEY,
+        "linux".into(),
+        "Test Linux".into(),
+        restarted_clip.clone(),
+    );
+    restarted.remember_devices(devices_file);
+    restarted.dial_remembered();
+    wait_for("reconnected via remembered address", || {
+        restarted.is_connected("mac-mini")
+    });
+
+    server_clip.copy("reconnected without mdns");
+    wait_for("clip after remembered reconnect", || {
+        restarted_clip.current().as_deref() == Some("reconnected without mdns")
+    });
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn device_dialer_skips_reassigned_peer_and_connects_to_expected_device() {
+    let wrong = node("other-pc", KEY);
+    let target = node("expected-mac", KEY);
+    let client = node("client", KEY);
+
+    // Simulates DHCP reassigning `expected-mac`'s old IP to `other-pc`:
+    // the device-specific dialer must reject `other-pc` and move on to `target`.
+    client.hub.dial_device(
+        "expected-mac".into(),
+        Arc::new(Mutex::new(vec![
+            wrong.address.to_string(),
+            target.address.to_string(),
+        ])),
+    );
+    wait_for("connected to expected device past reassigned address", || {
+        client.hub.is_connected("expected-mac") && target.hub.is_connected("client")
+    });
+    assert!(!client.hub.is_connected("other-pc"));
+}
+
+#[test]
+fn presence_gossips_peer_address_for_direct_reconnect() {
+    let Some(ip) = if_addrs::get_if_addrs()
+        .unwrap()
+        .into_iter()
+        .find_map(|interface| match interface.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_private() && !ip.is_loopback() => Some(ip),
+            _ => None,
+        })
+    else {
+        return;
+    };
+
+    let b_listener = TcpListener::bind((ip, 0)).unwrap();
+    let b_addr = b_listener.local_addr().unwrap();
+    let b = Hub::new(
+        KEY,
+        "dev-b".into(),
+        "Mac Mini".into(),
+        Arc::new(MemoryClipboard::default()),
+    );
+    b.serve(b_listener);
+
+    let a_listener = TcpListener::bind((ip, 0)).unwrap();
+    let a_addr = a_listener.local_addr().unwrap();
+    let a = Hub::new(
+        KEY,
+        "dev-a".into(),
+        "Laptop".into(),
+        Arc::new(MemoryClipboard::default()),
+    );
+    a.serve(a_listener);
+    a.dial(Arc::new(Mutex::new(vec![b_addr.to_string()])));
+    wait_for("a connected to b", || a.is_connected("dev-b"));
+
+    // c connects only to a, learns b's LAN endpoint from a's Presence, and
+    // connects directly to b via dial_remembered without mDNS.
+    let c = Hub::new(
+        KEY,
+        "dev-c".into(),
+        "Linux Desktop".into(),
+        Arc::new(MemoryClipboard::default()),
+    );
+    c.dial_remembered();
+    c.dial(Arc::new(Mutex::new(vec![a_addr.to_string()])));
+    wait_for("c directly connected to b via presence gossip", || {
+        c.is_connected("dev-b") && b.is_connected("dev-c")
+    });
+}
+
+#[test]
+fn hello_and_endpoints_persist_tailscale_addresses_and_gossip_updates() {
+    let dir = std::env::temp_dir().join(format!(
+        "copyblip-tailscale-sync-{}",
+        hex::encode(rand::random::<[u8; 8]>())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let devices_path = dir.join("devices.json");
+
+    let desktop = node("desktop", KEY);
+    desktop.hub.remember_devices(devices_path.clone());
+    let observer = node("observer", KEY);
+    connect(&desktop, &observer);
+    wait_for("observer connected", || desktop.hub.peer_count() == 1);
+
+    let mut stream = TcpStream::connect(desktop.address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (mut sealer, mut opener) = handshake(&mut stream, &KEY, Role::Initiator).unwrap();
+    sealer
+        .send(
+            &mut stream,
+            &Message::Hello {
+                binary: true,
+                device: "macbook".into(),
+                name: "MacBook".into(),
+                port: Some(47820),
+                addresses: vec![
+                    "192.168.50.35:47820".into(),
+                    "100.64.0.9:47820".into(),
+                    "8.8.8.8:47820".into(),
+                ],
+                devices: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        opener.recv(&mut stream).unwrap(),
+        Message::Hello { .. }
+    ));
+
+    wait_for("macbook tailscale address persisted", || {
+        std::fs::read_to_string(&devices_path)
+            .ok()
+            .is_some_and(|json| {
+                json.contains("100.64.0.9:47820")
+                    && json.contains("192.168.50.35:47820")
+                    && !json.contains("8.8.8.8:47820")
+            })
+    });
+
+    // Simulate Tailscale coming up with a new address while already connected.
+    sealer
+        .send(
+            &mut stream,
+            &Message::Endpoints {
+                addresses: vec!["100.100.10.11:47820".into(), "127.0.0.1:47820".into()],
+            },
+        )
+        .unwrap();
+    wait_for("updated tailscale address persisted", || {
+        std::fs::read_to_string(&devices_path)
+            .ok()
+            .is_some_and(|json| {
+                json.contains("100.100.10.11:47820") && !json.contains("127.0.0.1:47820")
+            })
+    });
+
+    // Observer should have learned MacBook's Tailscale address via presence gossip.
+    let observer_devices = dir.join("observer-devices.json");
+    observer.hub.remember_devices(observer_devices.clone());
+    // Send one more update so observer persists after remember_devices is attached.
+    sealer
+        .send(
+            &mut stream,
+            &Message::Endpoints {
+                addresses: vec!["100.100.10.12:47820".into()],
+            },
+        )
+        .unwrap();
+    wait_for("observer learned tailscale address", || {
+        std::fs::read_to_string(&observer_devices)
+            .ok()
+            .is_some_and(|json| json.contains("100.100.10.12:47820"))
+    });
+
+    drop(stream);
+    wait_for("macbook disconnected", || desktop.hub.peer_count() == 1);
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -2,13 +2,31 @@
 //! puts on the clipboard, for apps that don't offer or read the "PNG" format.
 //! Plain byte handling, so it's tested on every platform.
 use anyhow::{Context, Result, ensure};
-use image::{ImageFormat, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use std::io::Cursor;
 
 const FILE_HEADER_LEN: usize = 14;
 const INFO_HEADER_LEN: usize = 40;
 const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
+const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
+
+fn decode(bytes: &[u8], format: ImageFormat) -> Result<RgbaImage> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits.max_image_width = Some(32768);
+    limits.max_image_height = Some(32768);
+    reader.limits(limits);
+    let decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    ensure!(
+        u64::from(width) * u64::from(height) <= MAX_DECODE_BYTES / 4
+            && decoder.total_bytes() <= MAX_DECODE_BYTES,
+        "clipboard image too large to decode"
+    );
+    Ok(DynamicImage::from_decoder(decoder)?.into_rgba8())
+}
 
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
@@ -45,9 +63,8 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>> {
     file.extend_from_slice(&[0; 4]);
     file.extend_from_slice(&(pixels_at as u32).to_le_bytes());
     file.extend_from_slice(dib);
-    let mut image = image::load_from_memory_with_format(&file, ImageFormat::Bmp)
-        .context("unreadable bitmap on the clipboard")?
-        .to_rgba8();
+    let mut image =
+        decode(&file, ImageFormat::Bmp).context("unreadable bitmap on the clipboard")?;
     // Screenshots are 32-bit with an alpha byte of zero that means nothing.
     if bit_count == 32 && compression == BI_RGB && image.pixels().all(|p| p[3] == 0) {
         image.pixels_mut().for_each(|p| p[3] = 255);
@@ -55,12 +72,26 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>> {
     encode_png(&image)
 }
 
+pub fn optional_bitmap(png: &[u8]) -> Result<Option<Vec<u8>>> {
+    let decoder = ImageReader::with_format(Cursor::new(png), ImageFormat::Png).into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    ensure!(
+        width <= 32768 && height <= 32768,
+        "invalid image dimensions"
+    );
+    if u64::from(width) * u64::from(height) > MAX_DECODE_BYTES / 4
+        || decoder.total_bytes() > MAX_DECODE_BYTES
+    {
+        return Ok(None);
+    }
+    drop(decoder);
+    png_to_dib(png).map(Some)
+}
+
 /// Builds a 32-bit bottom-up DIB. Transparent areas are drawn on white, since
 /// apps that only read DIBs ignore alpha.
 pub fn png_to_dib(png: &[u8]) -> Result<Vec<u8>> {
-    let image = image::load_from_memory_with_format(png, ImageFormat::Png)
-        .context("not a valid PNG")?
-        .to_rgba8();
+    let image = decode(png, ImageFormat::Png).context("not a valid PNG")?;
     let (width, height) = image.dimensions();
     let size = width as usize * height as usize * 4;
     let mut dib = Vec::with_capacity(INFO_HEADER_LEN + size);
@@ -143,6 +174,26 @@ mod tests {
         padded.extend_from_slice(&[0; 13]);
         assert_eq!(trim_png(&padded), png.as_slice());
         assert_eq!(trim_png(b"not a png"), b"not a png");
+    }
+
+    #[test]
+    fn high_resolution_png_skips_the_legacy_bitmap() {
+        let mut png = encode_png(&sample()).unwrap();
+        assert!(optional_bitmap(&png).unwrap().is_some());
+        png[16..20].copy_from_slice(&8064u32.to_be_bytes());
+        png[20..24].copy_from_slice(&6048u32.to_be_bytes());
+        png[29..33].copy_from_slice(&1541797552u32.to_be_bytes());
+        assert!(optional_bitmap(&png).unwrap().is_none());
+        assert!(optional_bitmap(b"invalid").is_err());
+    }
+
+    #[test]
+    fn oversized_bitmap_is_rejected_before_decoding_pixels() {
+        let mut dib = png_to_dib(&encode_png(&sample()).unwrap()).unwrap();
+        dib[4..8].copy_from_slice(&8192i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&8192i32.to_le_bytes());
+        let error = dib_to_png(&dib).unwrap_err();
+        assert!(error.root_cause().to_string().contains("too large"));
     }
 
     #[test]

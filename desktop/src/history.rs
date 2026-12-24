@@ -79,6 +79,7 @@ impl History {
                     .map_or(0, |metadata| metadata.len()),
             };
         }
+        history.remove_strays();
         if history.trim(HISTORY_BYTES) {
             history.changed();
         }
@@ -121,6 +122,36 @@ impl History {
         });
         self.trim(HISTORY_BYTES);
         self.changed();
+    }
+
+    /// Deletes saved images the list doesn't mention, and half-written lists,
+    /// as a crash can leave. Otherwise they'd stay on disk where nothing in
+    /// the window shows or removes them, even after Clear All.
+    fn remove_strays(&self) {
+        let Some(files) = self.dir.as_ref().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+            return;
+        };
+        for path in files.flatten().map(|file| file.path()) {
+            let half_written = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".history.json.") && name.ends_with(".tmp"));
+            let stray = half_written
+                || path.extension().is_some_and(|extension| extension == "png")
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|id| {
+                        is_valid_clip_id(id)
+                            && !self
+                                .entries
+                                .iter()
+                                .any(|entry| entry.id == id && entry.text.is_none())
+                    });
+            if stray {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 
     fn trim(&mut self, budget: u64) -> bool {
@@ -201,6 +232,7 @@ impl History {
     pub fn clear(&mut self) {
         let ids: Vec<String> = self.entries.drain(..).map(|entry| entry.id).collect();
         ids.iter().for_each(|id| self.forget_image(id));
+        self.remove_strays();
         self.changed();
     }
 
@@ -209,7 +241,7 @@ impl History {
         if let Some(dir) = &self.dir {
             let result = private_dir(dir)
                 .and_then(|()| Ok(serde_json::to_vec(&self.entries)?))
-                .and_then(|json| crate::config::write_private(&dir.join("history.json"), &json));
+                .and_then(|json| crate::config::write_private_atomic(&dir.join("history.json"), &json));
             if let Err(error) = result {
                 eprintln!("couldn't save the history: {error:#}");
             }
@@ -383,6 +415,33 @@ mod tests {
         assert!(!history.thumbnails.contains_key("a1"));
         assert_eq!(history.content("a2").unwrap(), image);
         history.worker.take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn images_missing_from_the_list_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("copyblip-strays-{}", rand::random::<u64>()));
+        let mut history = History::open(dir.clone());
+        history.add(Direction::Sent, None, "a1", &Content::Image(png(4, 4)));
+        std::fs::write(dir.join("b2.png"), b"stray").unwrap();
+        std::fs::write(dir.join(".history.json.1.ab.tmp"), b"stray").unwrap();
+        std::fs::write(dir.join("Not a clip.png"), b"not ours").unwrap();
+        let mut history = History::open(dir.clone());
+        assert!(dir.join("a1.png").exists());
+        assert!(!dir.join("b2.png").exists());
+        assert!(!dir.join(".history.json.1.ab.tmp").exists());
+        assert!(dir.join("Not a clip.png").exists());
+
+        std::fs::write(dir.join("c3.png"), b"stray").unwrap();
+        history.clear();
+        assert!(!dir.join("a1.png").exists());
+        assert!(!dir.join("c3.png").exists());
+
+        // A damaged list doesn't leave its images behind either.
+        history.add(Direction::Sent, None, "d4", &Content::Image(png(4, 4)));
+        std::fs::write(dir.join("history.json"), b"[{").unwrap();
+        History::open(dir.clone());
+        assert!(!dir.join("d4.png").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

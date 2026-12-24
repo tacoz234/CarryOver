@@ -95,7 +95,8 @@ enum Command {
         key: PathBuf,
     },
     /// For publishing: write a signed manifest.json for the programs in a
-    /// folder, named carryover-<platform>[.exe]
+    /// folder, named carryover-<platform>[.exe], and zipped Mac apps, named
+    /// carryover-<platform>-app.zip
     #[command(hide = true)]
     ReleaseManifest {
         #[arg(long)]
@@ -586,10 +587,11 @@ This PC stays in your group, so installing Carryover again picks up where it lef
             let mut files = std::collections::BTreeMap::new();
             for entry in std::fs::read_dir(&folder)? {
                 let name = entry?.file_name().to_string_lossy().into_owned();
-                let Some(platform) = name
-                    .strip_prefix("carryover-")
-                    .map(|rest| rest.trim_end_matches(".exe").to_owned())
-                else {
+                let Some(platform) = name.strip_prefix("carryover-").map(|rest| {
+                    rest.trim_end_matches(".exe")
+                        .trim_end_matches(".zip")
+                        .to_owned()
+                }) else {
                     continue;
                 };
                 let bytes = std::fs::read(folder.join(&name))?;

@@ -79,7 +79,11 @@ impl Targets {
         let fullname = service.get_fullname().to_ascii_lowercase();
         let peer = service.get_property_val_str("device");
         let Some(peer_id) = peer.filter(|id| {
-            service.get_property_val_str("group") == Some(group) && !id.is_empty() && *id != device
+            service.get_property_val_str("group") == Some(group)
+                // Anyone on the network can advertise anything, and this goes
+                // in the log.
+                && crate::config::is_valid_device_id(id)
+                && *id != device
         }) else {
             self.removed(&fullname);
             return Resolution::NoDial;
@@ -221,7 +225,7 @@ pub fn start(hub: Arc<Hub>, key: &GroupKey, device: &str, port: u16) -> Result<(
                 }
                 Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
                     if targets.by_fullname.contains_key(&fullname.to_ascii_lowercase()) {
-                        eprintln!("lost {fullname}");
+                        eprintln!("lost {fullname:?}");
                     }
                     targets.removed(&fullname)
                 }
@@ -371,6 +375,7 @@ mod tests {
             vec![("device", "laptop")],
             vec![("group", "g")],
             vec![("device", ""), ("group", "g")],
+            vec![("device", "laptop\nfake log line"), ("group", "g")],
         ] {
             let Resolution::Dial(_, shared) = targets.resolved(&valid, "g", "self") else {
                 panic!("expected a new dialer")

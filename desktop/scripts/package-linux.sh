@@ -12,7 +12,7 @@ case "$arch" in x86_64|aarch64) ;; *) echo "Unsupported architecture: $arch" >&2
 output=${1:-"$root/target"}
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
-cargo build --release
+cargo build --locked --release
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/Carryover"

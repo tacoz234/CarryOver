@@ -295,7 +295,7 @@ pub fn offer_webview() -> bool {
                 true,
             );
             if open_page {
-                let _ = std::process::Command::new("explorer.exe")
+                let _ = std::process::Command::new(webview2::system_program("explorer.exe"))
                     .arg(webview2::DOWNLOAD_PAGE)
                     .spawn();
             }

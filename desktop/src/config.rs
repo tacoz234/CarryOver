@@ -129,12 +129,12 @@ impl Config {
             return Ok(());
         }
         fs::create_dir_all(dir)?;
-        write_private(&dir.join(DEVICE_ID_FILE), self.device.as_bytes())
+        write_private_durable(&dir.join(DEVICE_ID_FILE), self.device.as_bytes())
     }
 
     /// Saves changes to an existing config.
     pub fn update(&self, dir: &Path) -> Result<()> {
-        write_private(&dir.join("config.json"), &serde_json::to_vec_pretty(self)?)
+        write_private_durable(&dir.join("config.json"), &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn key(&self) -> Result<GroupKey> {
@@ -168,7 +168,7 @@ impl Config {
         // Persist the device-id sidecar before committing config.json so a
         // write failure doesn't report failure after already changing groups.
         self.keep_device_id(dir)?;
-        write_private(&path, &serde_json::to_vec_pretty(self)?)?;
+        write_private_durable(&path, &serde_json::to_vec_pretty(self)?)?;
         if switching_groups {
             // Nothing from the old group—known devices, tombstones, or clips—
             // should carry over into a new group.
@@ -258,6 +258,17 @@ pub(crate) fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
 /// Writes `contents` privately via a sibling temp file and replaces `path`,
 /// so an interrupted write never truncates an existing config or device book.
 pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    replace_private(path, contents, false)
+}
+
+/// Like `write_private_atomic`, but on disk before it replaces the old file,
+/// so not even a power cut loses it. For the config, which holds the group's
+/// only key: a damaged one can't be told from having no group.
+fn write_private_durable(path: &Path, contents: &[u8]) -> Result<()> {
+    replace_private(path, contents, true)
+}
+
+fn replace_private(path: &Path, contents: &[u8], sync: bool) -> Result<()> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -267,7 +278,16 @@ pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         std::process::id(),
         hex::encode(rand::random::<[u8; 4]>())
     ));
-    write_private(&tmp, contents)?;
+    let written = write_private(&tmp, contents).and_then(|()| {
+        if sync {
+            fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
+        }
+        Ok(())
+    });
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
     match fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         #[cfg(windows)]
@@ -439,6 +459,30 @@ mod tests {
         // Ones that saved addresses or a relay load too. They're dropped.
         let old = r#"{"device":"ab","group_key":"00","peers":["mac:1"],"relay":"wss://x.dev"}"#;
         assert!(serde_json::from_str::<Config>(old).is_ok());
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_group_and_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!(
+            "copyblip-config-atomic-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        let mut config = Config::new(&[1; 32]);
+        config.save(&dir, false).unwrap();
+        config.auto_update = false;
+        config.update(&dir).unwrap();
+        assert!(!Config::load(&dir).unwrap().auto_update);
+        // A folder in the way makes the final rename fail.
+        let blocked = dir.join("blocked");
+        fs::create_dir_all(blocked.join("child")).unwrap();
+        assert!(write_private_durable(&blocked, b"new").is_err());
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["blocked", "config.json", "device-id"]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

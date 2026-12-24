@@ -240,7 +240,7 @@ pub fn open(path: &std::path::Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(windows)]
-    let program = "explorer.exe";
+    let program = crate::webview2::system_program("explorer.exe");
     #[cfg(target_os = "linux")]
     let program = "xdg-open";
     std::process::Command::new(program)

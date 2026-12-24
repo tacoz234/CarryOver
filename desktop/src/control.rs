@@ -56,7 +56,12 @@ pub fn listen(dir: &Path, handle: impl Fn(Command) + Send + 'static) -> Result<G
     let contents = format!("{port} {token}\n");
     let path = write_endpoint(dir, &contents)?;
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                // Such as too many open files. Retrying right away would spin.
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
             let mut line = String::new();

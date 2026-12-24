@@ -70,7 +70,7 @@ pub fn refresh() -> Result<()> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -114,7 +114,7 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 pub(crate) fn reg(args: &[&str]) -> Result<bool> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let status = std::process::Command::new("reg.exe")
+    let status = std::process::Command::new(crate::webview2::system_program(r"System32\reg.exe"))
         .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

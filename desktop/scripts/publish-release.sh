@@ -17,7 +17,7 @@
 # Bump `version` in Cargo.toml first: copies only update to newer versions.
 # Needs the signing key (see src/update.rs) and MinGW: brew install mingw-w64
 # Also needs the Developer ID identity and notarytool profile that
-# scripts/package-mac.sh uses: installed Mac apps from 0.4.4 on update by
+# scripts/package-mac.sh uses: installed Mac apps after 0.4.4 update by
 # swapping in the whole app, and refuse one not signed with that Developer ID.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -62,8 +62,8 @@ if [ -z "$stage_only" ]; then
     fi
   done
 fi
-cargo build --quiet --release
-cargo build --quiet --release --target x86_64-pc-windows-gnu
+cargo build --quiet --locked --release
+cargo build --quiet --locked --release --target x86_64-pc-windows-gnu
 
 if [ -z "$stage_only" ]; then
   stage=$(mktemp -d)
@@ -71,7 +71,7 @@ if [ -z "$stage_only" ]; then
 fi
 mkdir -p "$stage"
 mac=macos-$(uname -m | sed s/arm64/aarch64/)
-# Copies up to 0.4.3 replace only the program, and sign the app ad hoc.
+# Copies up to 0.4.4 replace only the program, and sign the app ad hoc.
 cp target/release/carryover "$stage/carryover-$mac"
 cp target/x86_64-pc-windows-gnu/release/carryover.exe "$stage/carryover-windows-x86_64.exe"
 # The signed, notarized app and disk image. Later copies replace the whole app.

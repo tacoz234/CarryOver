@@ -67,6 +67,7 @@ On negotiated connections, desktops reply to incoming copies with `{"t":"ack","i
 - A clip ID contains 1 to 64 lowercase ASCII hexadecimal digits (`0–9`, `a–f`). Devices generate 32-digit IDs and drop any `clip` or `image` with an invalid ID before applying or forwarding it.
 - A `clip` or `image` with an ID that's already been seen is dropped. Otherwise it's applied and forwarded to other connections. If the content is already on the clipboard, it isn't rewritten, but it's still forwarded: a device that was away when the content first went around may be reachable only through this one.
 - When a copy holds both text and an image, only the text is sent.
+- Empty text isn't sent, and a `clip` with empty text is rejected.
 - The most recent clip to arrive wins. Device clocks aren't used, so a wrong clock can't block a device.
 - Nothing is sent on startup or connect, only after a new copy.
 - `latest` requests the most recent clip with its original ID. If none exists, negotiated peers reply with `{"t":"empty"}`; legacy peers stay silent.

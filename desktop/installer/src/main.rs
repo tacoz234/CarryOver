@@ -78,7 +78,7 @@ fn stop_running() {
     }
     // copyblip.exe is the name up to 0.4.1.
     for image in ["carryover.exe", "copyblip.exe"] {
-        let _ = hidden("taskkill.exe").args(["/f", "/im", image]).status();
+        let _ = hidden(r"System32\taskkill.exe").args(["/f", "/im", image]).status();
     }
 }
 
@@ -157,7 +157,10 @@ fn blocked(folder: &Path) -> String {
     )
 }
 
+/// A program that comes with Windows, by its path below the Windows folder.
 fn hidden(program: &str) -> std::process::Command {
+    #[cfg(windows)]
+    let program = webview2::system_program(program);
     let mut command = std::process::Command::new(program);
     command
         .stdout(std::process::Stdio::null())

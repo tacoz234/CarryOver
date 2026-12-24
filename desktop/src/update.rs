@@ -179,7 +179,7 @@ fn check_at(feed: &str, key: &VerifyingKey) -> Result<Option<Release>> {
 /// The manifest entry this copy installs. Installed Mac apps take the whole
 /// signed app, `<platform>-app`: its Developer ID signature also seals
 /// Info.plist, which changes every version, so a new executable alone can't
-/// keep it. Copies up to 0.4.3 take `<platform>` and re-sign ad hoc.
+/// keep it. Copies up to 0.4.4 take `<platform>` and re-sign ad hoc.
 fn update_key() -> String {
     #[cfg(target_os = "macos")]
     if executable()
@@ -429,10 +429,12 @@ fn swap(a: &Path, b: &Path) -> Result<()> {
 /// two. The running program keeps its old executable until it restarts.
 #[cfg(target_os = "macos")]
 fn replace_bundle(bundle: &Path, archive: &[u8], requirement: Option<&str>) -> Result<()> {
-    struct Cleanup(PathBuf);
+    struct Cleanup(Option<PathBuf>);
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Some(path) = &self.0 {
+                let _ = std::fs::remove_dir_all(path);
+            }
         }
     }
     // Beside the app, so the swap stays on one volume.
@@ -444,7 +446,7 @@ fn replace_bundle(bundle: &Path, archive: &[u8], requirement: Option<&str>) -> R
             hex::encode(rand::random::<[u8; 8]>())
         ));
     std::fs::create_dir(&work).context("can't write to the folder Carryover is in")?;
-    let _cleanup = Cleanup(work.clone());
+    let mut cleanup = Cleanup(Some(work.clone()));
     let zip = work.join("Carryover.zip");
     std::fs::write(&zip, archive)?;
     let unpacked = work.join("unpacked");
@@ -477,7 +479,13 @@ fn replace_bundle(bundle: &Path, archive: &[u8], requirement: Option<&str>) -> R
     }
     swap(&staged, bundle).context("couldn't put the update in place")?;
     if !valid_bundle_signature(bundle).unwrap_or(false) {
-        swap(&staged, bundle).context("couldn't restore the app after a bad update")?;
+        if let Err(error) = swap(&staged, bundle) {
+            // The working app is the one in the staging folder now.
+            cleanup.0 = None;
+            return Err(error).with_context(|| {
+                format!("couldn't restore the app; it's kept at {}", staged.display())
+            });
+        }
         anyhow::bail!("updated app signature is invalid; restored the old app");
     }
     Ok(())

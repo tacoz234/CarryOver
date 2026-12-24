@@ -25,6 +25,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// More are dropped on accept, so strangers on the network can't tie up
 /// unbounded threads and memory.
 const MAX_PENDING_HANDSHAKES: usize = 32;
+/// How many of those one address may hold, so a single stalling host can't
+/// keep everyone else out.
+const MAX_PENDING_PER_ADDRESS: usize = 8;
+/// How often a rejected incoming connection is logged. Anyone on the network
+/// can cause one, and mustn't be able to fill the disk with log lines.
+const REJECTED_LOG_INTERVAL: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(45);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,7 +54,8 @@ type Hash = [u8; 32];
 
 fn invalid_size(content: &Content) -> bool {
     match content {
-        Content::Text(text) => text.len() > MAX_TEXT,
+        // Syncing an empty copy would only wipe the other clipboards.
+        Content::Text(text) => !(1..=MAX_TEXT).contains(&text.len()),
         Content::Image(png) => !(1..=MAX_IMAGE).contains(&png.len()),
     }
 }
@@ -713,25 +720,46 @@ pub struct Hub {
     devices: Mutex<Devices>,
     peers_wakeup: (Mutex<u64>, Condvar),
     pub history: Mutex<History>,
-    pending: Arc<AtomicUsize>,
+    pending: Arc<Mutex<HashMap<IpAddr, usize>>>,
     max_pending: usize,
 }
 
 /// A place among the incoming connections still handshaking, given back
 /// when dropped.
-struct PendingSlot(Arc<AtomicUsize>);
+struct PendingSlot {
+    pending: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    address: IpAddr,
+}
 
 impl PendingSlot {
-    fn acquire(pending: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
-        let slot = Self(pending.clone());
-        // Over the limit, dropping the slot takes the count back down.
-        (pending.fetch_add(1, Ordering::AcqRel) < max).then_some(slot)
+    fn acquire(
+        pending: &Arc<Mutex<HashMap<IpAddr, usize>>>,
+        address: IpAddr,
+        max: usize,
+    ) -> Option<Self> {
+        let address = address.to_canonical();
+        let mut counts = pending.lock().unwrap();
+        let held = counts.get(&address).copied().unwrap_or(0);
+        if held >= MAX_PENDING_PER_ADDRESS || counts.values().sum::<usize>() >= max {
+            return None;
+        }
+        counts.insert(address, held + 1);
+        Some(Self {
+            pending: pending.clone(),
+            address,
+        })
     }
 }
 
 impl Drop for PendingSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let mut counts = self.pending.lock().unwrap();
+        if let Some(held) = counts.get_mut(&self.address) {
+            *held -= 1;
+            if *held == 0 {
+                counts.remove(&self.address);
+            }
+        }
     }
 }
 
@@ -795,7 +823,7 @@ impl Hub {
             devices: Mutex::new(Devices::default()),
             peers_wakeup: (Mutex::new(0), Condvar::new()),
             history: Mutex::new(History::default()),
-            pending: Arc::new(AtomicUsize::new(0)),
+            pending: Arc::default(),
             max_pending: MAX_PENDING_HANDSHAKES,
         })
     }
@@ -1151,6 +1179,10 @@ impl Hub {
         if self.paused.load(Ordering::Relaxed) {
             return;
         }
+        if matches!(&content, Content::Text(text) if text.is_empty()) {
+            // Some apps clear the clipboard this way. It's not a problem to report.
+            return;
+        }
         if invalid_size(&content) {
             self.problem("Copy is empty or exceeds the size limit".into());
             return;
@@ -1295,12 +1327,21 @@ impl Hub {
         }
         let hub = self.clone();
         thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            let last_rejected = Arc::new(Mutex::new(None::<Instant>));
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else {
+                    // Such as too many open files. Retrying right away would spin.
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
                 // Dropping the stream closes it.
-                let Some(slot) = PendingSlot::acquire(&hub.pending, hub.max_pending) else {
+                let Some(slot) = stream.peer_addr().ok().and_then(|peer| {
+                    PendingSlot::acquire(&hub.pending, peer.ip(), hub.max_pending)
+                }) else {
                     continue;
                 };
                 let hub = hub.clone();
+                let last_rejected = last_rejected.clone();
                 thread::spawn(move || {
                     let peer = stream.peer_addr();
                     let mut established = false;
@@ -1310,7 +1351,8 @@ impl Hub {
                         Some(slot),
                         None,
                         &mut established,
-                    ) {
+                    ) && (established || log_due(&mut last_rejected.lock().unwrap()))
+                    {
                         eprintln!("connection from {peer:?} ended: {error:#}");
                     }
                 });
@@ -1864,6 +1906,15 @@ impl Failures {
     }
 }
 
+/// Whether to log now, at most once per `REJECTED_LOG_INTERVAL`.
+fn log_due(last: &mut Option<Instant>) -> bool {
+    let due = last.is_none_or(|at| at.elapsed() >= REJECTED_LOG_INTERVAL);
+    if due {
+        *last = Some(Instant::now());
+    }
+    due
+}
+
 fn write_loop(
     mut stream: TcpStream,
     mut sealer: Sealer,
@@ -1944,6 +1995,28 @@ mod tests {
     }
 
     #[test]
+    fn rejected_connections_are_logged_at_most_once_per_interval() {
+        let mut last = None;
+        assert!(log_due(&mut last));
+        assert!(!log_due(&mut last));
+        last = Instant::now().checked_sub(REJECTED_LOG_INTERVAL);
+        assert!(log_due(&mut last));
+    }
+
+    #[test]
+    fn empty_text_is_neither_sent_nor_applied() {
+        let clipboard = Arc::new(crate::clipboard::MemoryClipboard::default());
+        let hub = Hub::new([0; 32], "local".into(), "test".into(), clipboard.clone());
+        hub.local_change(1, Content::Text("keep".into()));
+        clipboard.copy("keep");
+        let latest = hub.state.lock().unwrap().last_clip.clone();
+        hub.local_change(2, Content::Text(String::new()));
+        assert!(!hub.remote_clip(0, "ab".into(), Content::Text(String::new()), None));
+        assert_eq!(latest, hub.state.lock().unwrap().last_clip);
+        assert_eq!(clipboard.current().as_deref(), Some("keep"));
+    }
+
+    #[test]
     fn empty_images_never_replace_latest() {
         let clipboard = Arc::new(crate::clipboard::MemoryClipboard::default());
         let hub = Hub::new([0; 32], "local".into(), "test".into(), clipboard);
@@ -2019,7 +2092,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         hub.serve(listener);
-        let pending = || hub.pending.load(Ordering::Acquire);
+        let pending = || hub.pending.lock().unwrap().values().sum::<usize>();
 
         let mut first = TcpStream::connect(address).unwrap();
         let mut second = TcpStream::connect(address).unwrap();
@@ -2070,6 +2143,27 @@ mod tests {
         drop(third);
         wait_until("none pending", || pending() == 0);
         drop(peer);
+    }
+
+    #[test]
+    fn one_address_cannot_hold_every_pending_place() {
+        let pending = Arc::default();
+        let stalling: IpAddr = "192.168.1.66".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.168.1.66".parse().unwrap();
+        let phone: IpAddr = "192.168.1.20".parse().unwrap();
+        let acquire = |address| PendingSlot::acquire(&pending, address, MAX_PENDING_HANDSHAKES);
+
+        let mut held: Vec<_> = (0..MAX_PENDING_PER_ADDRESS)
+            .map(|_| acquire(stalling).unwrap())
+            .collect();
+        assert!(acquire(stalling).is_none());
+        assert!(acquire(mapped).is_none());
+        drop(acquire(phone).expect("another device was kept out"));
+
+        held.pop();
+        held.push(acquire(stalling).expect("a freed place wasn't given back"));
+        drop(held);
+        assert!(pending.lock().unwrap().is_empty());
     }
 
     #[test]

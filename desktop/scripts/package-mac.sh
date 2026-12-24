@@ -17,7 +17,7 @@ out=${1:-"$root/target"}
 cd "$root"
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 
-cargo build --quiet --release
+cargo build --quiet --locked --release
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 app="$work/Carryover.app"

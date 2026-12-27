@@ -1192,12 +1192,24 @@ impl Hub {
         if state.clipboard_version == Some((token, digest)) {
             return;
         }
-        if self.clipboard.delayed_ownership()
-            && state
-                .clipboard_version
-                .is_some_and(|(_, previous)| previous == digest)
+        if state
+            .clipboard_version
+            .is_some_and(|(_, previous)| previous == digest)
         {
+            // The same content put there again: Universal Clipboard passing
+            // back what another device received, an app that writes twice, or
+            // copying it again. A new clip would show up twice everywhere.
             state.clipboard_version = Some((token, digest));
+            // Offered again under its own ID, so only a device that missed it
+            // takes it. Images can be too large to resend for that, and with
+            // delayed ownership every clip received here looks like this.
+            if matches!(&content, Content::Text(_))
+                && !self.clipboard.delayed_ownership()
+                && let Some(last) = state.last_clip.clone()
+                && holds(&last, &content)
+            {
+                state.broadcast(&last, None);
+            }
             return;
         }
         state.clipboard_version = Some((token, digest));
@@ -2054,17 +2066,47 @@ mod tests {
     }
 
     #[test]
-    fn copying_the_same_text_again_creates_a_new_delivery() {
-        let clipboard = Arc::new(crate::clipboard::MemoryClipboard::default());
-        let hub = Hub::new([0; 32], "local".into(), "test".into(), clipboard.clone());
-        let copy = || {
-            clipboard.copy("same");
-            hub.local_change(clipboard.change_token(), clipboard.read().unwrap().unwrap());
-            hub.state.lock().unwrap().last_clip.clone().unwrap()
+    fn the_same_content_again_is_offered_as_the_same_clip() {
+        let (hub, received) = hub_with_peer();
+        let copy = |token, text: &str| hub.local_change(token, Content::Text(text.into()));
+        let next = || match received.try_recv().ok()?.message.as_ref() {
+            Message::Clip { id, text, .. } => Some((id.clone(), text.clone())),
+            other => panic!("unexpected {other:?}"),
         };
-        let first = copy();
-        let second = copy();
-        assert_ne!(first, second);
+        copy(100, "same");
+        let first = next().unwrap();
+        copy(101, "same");
+        assert_eq!(next().unwrap(), first);
+
+        // Something else in between makes it a new copy.
+        copy(102, "other");
+        next().unwrap();
+        copy(103, "same");
+        assert_ne!(next().unwrap().0, first.0);
+    }
+
+    #[test]
+    fn a_received_clip_written_again_keeps_its_id_and_credit() {
+        let (hub, received) = hub_with_peer();
+        let from = Origin {
+            device: "pc".into(),
+            name: "PC".into(),
+        };
+        assert!(hub.remote_clip(9, "ab".into(), Content::Text("hi".into()), Some(from)));
+        while received.try_recv().is_ok() {}
+        // As when Universal Clipboard passes it back from a phone.
+        hub.local_change(1000, Content::Text("hi".into()));
+        let queued = received.try_recv().unwrap();
+        let Message::Clip { id, from, .. } = queued.message.as_ref() else {
+            panic!("expected the clip");
+        };
+        assert_eq!(id, "ab");
+        assert_eq!(from.as_ref().unwrap().device, "pc");
+        // Images aren't resent just for that.
+        hub.local_change(1001, Content::Image(vec![1]));
+        assert!(received.try_recv().is_ok());
+        hub.local_change(1002, Content::Image(vec![1]));
+        assert!(received.try_recv().is_err());
     }
 
     #[test]

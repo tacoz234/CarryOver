@@ -392,9 +392,22 @@ final class SyncModel {
             do { try png.write(to: file, options: .atomic) }
             catch { return }
         }
-        var items = history.filter { $0.id != id }
+        // The same content is listed once, at its latest.
+        let repeats = history.filter { $0.id != id && Self.holds($0, content) }
+        repeats.forEach(removeFiles)
+        var items = history.filter { item in item.id != id && !repeats.contains { $0.id == item.id } }
         items.insert(HistoryItem(id: id, date: now, direction: direction, peers: names, text: text), at: 0)
         retainRecent(items)
+    }
+
+    private static func holds(_ item: HistoryItem, _ content: Content) -> Bool {
+        switch content {
+        case let .text(text): return item.text == text
+        case let .image(png):
+            guard item.text == nil, let file = imageFile(item.id),
+                  (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) == png.count else { return false }
+            return (try? Data(contentsOf: file)) == png
+        }
     }
 
     private func retainRecent(_ items: [HistoryItem]) {
@@ -461,8 +474,10 @@ final class SyncModel {
         let board = UIPasteboard.general
         if let text = item.text {
             board.string = text
+            lastContent = .text(text)
         } else if let file = Self.imageFile(item.id), let png = try? Data(contentsOf: file) {
             board.setItems([[UTType.png.identifier: png]])
+            lastContent = .image(png)
         } else {
             return
         }
@@ -474,6 +489,7 @@ final class SyncModel {
     /// Copies text, such as the invite link, without sending it to the group.
     func copyWithoutSending(_ text: String) {
         UIPasteboard.general.string = text
+        lastContent = .text(text)
         handledChangeCount = UIPasteboard.general.changeCount
         tookClipboard()
         markAppWrite()
@@ -545,6 +561,16 @@ final class SyncModel {
         }
     }
 
+    /// What Carryover last put on the clipboard or sent from it.
+    private var lastContent: Content?
+
+    /// Whether `content` is on the clipboard already. Universal Clipboard can
+    /// make a computer share a clip again as its own; writing that here would
+    /// set it off once more.
+    private func isOnClipboard(_ content: Content) -> Bool {
+        content == lastContent && UIPasteboard.general.changeCount == handledChangeCount
+    }
+
     /// Something newer than any clip that arrived so far went on the clipboard.
     private func tookClipboard() {
         arrivals += 1
@@ -554,6 +580,10 @@ final class SyncModel {
 
     private func apply(_ received: Received, order: Int, newest: Bool) {
         guard received.id != lastClipID, !history.contains(where: { $0.id == received.id }) else { return }
+        if isOnClipboard(received.content) {
+            lastClipID = received.id
+            return
+        }
         let board = UIPasteboard.general
         // A copy made here that isn't shared yet is newer, so it stays.
         let unshared = board.changeCount != handledChangeCount && (board.hasStrings || board.hasImages)
@@ -576,6 +606,7 @@ final class SyncModel {
         }
         lastClipID = received.id
         handledChangeCount = board.changeCount
+        lastContent = received.content
         onClipboard = order
         markAppWrite()
         record(.received, received.content, id: received.id, peers: [(device: received.viaDevice, name: received.via)], peerNames: [received.from])
@@ -659,7 +690,10 @@ final class SyncModel {
             let (sent, addresses) = try await client.send(content)
             try stillCurrent()
             // Unless something else went on the clipboard meanwhile, which set it.
-            if UIPasteboard.general.changeCount == changeCount { self.handledChangeCount = changeCount }
+            if UIPasteboard.general.changeCount == changeCount {
+                self.handledChangeCount = changeCount
+                self.lastContent = content
+            }
             self.remember(addresses)
             self.saw(sent.seen)
             self.lastClipID = sent.id
@@ -735,6 +769,10 @@ final class SyncModel {
             self.saw(seen)
             // A send waiting behind this shows its own status.
             guard let received = latest, received.id != self.lastClipID else {
+                return self.sendsInFlight > 0 ? nil : .upToDate
+            }
+            if self.isOnClipboard(received.content) {
+                self.lastClipID = received.id
                 return self.sendsInFlight > 0 ? nil : .upToDate
             }
             let board = UIPasteboard.general

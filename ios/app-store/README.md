@@ -1,6 +1,6 @@
 # iPhone and iPad distribution
 
-The app is version **0.4.5 (9)**, bundle ID `com.coledeterman.CopyBlip`, team `A6GZ8F6PF5`. It's **free**, with **manual release after approval**.
+The app is version **0.4.5 (10)**, bundle ID `com.coledeterman.CopyBlip`, team `A6GZ8F6PF5`. It's **free**, with **manual release after approval**.
 
 ## Status
 
@@ -12,7 +12,7 @@ Version 0.4.3 (build 7) sends images as encrypted binary data, raising the image
 
 Version 0.4.4 (build 8) accompanies desktop 0.4.4, which improves Tailscale reconnection and failover, persists and exchanges peer local/VPN addresses, adds macOS Local Network permission checks, and fixes Linux tray/reconnection reliability.
 
-Version 0.4.5 (build 9) gets new clips while the app is open and shows its version in Settings. It ships with desktop 0.4.5, the first notarized Mac release. iPhone version 0.4.4 was never uploaded, so this also carries its changes.
+Version 0.4.5 (build 10; 9 was only for testing) gets new clips while the app is open and shows its version in Settings. It ships with desktop 0.4.5, the first notarized Mac release. iPhone version 0.4.4 was never uploaded, so this also carries its changes.
 
 To ship a version:
 

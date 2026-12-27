@@ -3,7 +3,7 @@
   "sku": "carryover-ios",
   "primaryLocale": "en-US",
   "version": "0.4.5",
-  "build": "9",
+  "build": "10",
   "name": "Carryover: Shared Clipboard",
   "subtitle": "Copy here. Paste there.",
   "primaryCategory": "UTILITIES",
@@ -20,7 +20,7 @@
   "supportEmail": "determantechhelp@gmail.com",
   "betaAppDescription": "Share plain text and images between your iPhone, iPad and computers over the same local network. Requires the free Carryover desktop companion. iPhone/iPad syncing happens while the app is open.",
   "betaFeedbackEmail": "determantechhelp@gmail.com",
-  "whatsNew": "• New copies from your computers arrive while Carryover is open, without reopening it.\n• More reliable connections, including over Tailscale.\n• Your version number is now in Settings.",
+  "whatsNew": "• New copies from your computers arrive while Carryover is open, without reopening it.\n• The same copy no longer shows up more than once in Recent.\n• More reliable connections, including over Tailscale.\n• Your version number is now in Settings.",
   "privacy": {
     "tracking": false,
     "dataCollection": "NONE",

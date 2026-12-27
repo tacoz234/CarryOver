@@ -11,4 +11,4 @@ Requirements: a Mac or Windows PC and an iPhone/iPad on the same local network, 
 
 Only the local camera is used to read invite QR codes. There is no server login, demo account or developer-controlled cloud clipboard. Pairing codes are generated locally by the reviewer; please do not use a production user's group.
 
-The Mac companion is currently ad-hoc signed rather than notarized. If macOS blocks opening it, open System Settings > Privacy & Security > Open Anyway after the first launch attempt. The Windows companion may prompt for firewall permission; allow the trusted private network. If additional equipment or a demonstration video is needed, contact determantechhelp@gmail.com.
+The Mac companion is signed with a Developer ID and notarized by Apple. The Windows companion may prompt for firewall permission; allow the trusted private network. If additional equipment or a demonstration video is needed, contact determantechhelp@gmail.com.

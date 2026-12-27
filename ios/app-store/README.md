@@ -1,6 +1,6 @@
 # iPhone and iPad distribution
 
-The app is version **0.4.4 (8)**, bundle ID `com.coledeterman.CopyBlip`, team `A6GZ8F6PF5`. It's **free**, with **manual release after approval**.
+The app is version **0.4.5 (9)**, bundle ID `com.coledeterman.CopyBlip`, team `A6GZ8F6PF5`. It's **free**, with **manual release after approval**.
 
 ## Status
 
@@ -11,6 +11,8 @@ Version 0.4.2 (build 5) adds the five new screenshots per device, credits a rece
 Version 0.4.3 (build 7) sends images as encrypted binary data, raising the image limit from 16 MB to 100 MB with computers on 0.4.3, and computers now confirm or reject each clip they receive. It ships with desktop 0.4.3; older apps and computers fall back to the 16 MB Base64 format. Build 6 was used on the unmerged `fix-stuck-iphone-sync` branch, so this release skips to 7.
 
 Version 0.4.4 (build 8) accompanies desktop 0.4.4, which improves Tailscale reconnection and failover, persists and exchanges peer local/VPN addresses, adds macOS Local Network permission checks, and fixes Linux tray/reconnection reliability.
+
+Version 0.4.5 (build 9) gets new clips while the app is open and shows its version in Settings. It ships with desktop 0.4.5, the first notarized Mac release. iPhone version 0.4.4 was never uploaded, so this also carries its changes.
 
 To ship a version:
 
@@ -61,6 +63,6 @@ The source privacy manifest declares no tracking or collected data, and UserDefa
 
 ## Before review (a separate step)
 
-Verify the saved store record, processed build, price and manual-release choice. Finish the current age-rating questionnaire, App Privacy publication and any account-specific agreements or regional declarations in App Store Connect. Do not guess trader status or accept agreements automatically. Add a real review contact name and phone, then use the prepared reviewer notes. The Mac companion is not notarized yet; those notes disclose its installation flow.
+Verify the saved store record, processed build, price and manual-release choice. Finish the current age-rating questionnaire, App Privacy publication and any account-specific agreements or regional declarations in App Store Connect. Do not guess trader status or accept agreements automatically. Add a real review contact name and phone, then use the prepared reviewer notes.
 
 Run a TestFlight smoke test of fresh setup, denied camera/local-network/paste permissions, text/images in both directions, reconnection after a computer restarts, and history deletion on iPhone and iPad. No public accessibility-support claims should be made until separately tested.

@@ -20,6 +20,19 @@ public struct Received: Equatable, Sendable {
         self.viaDevice = via == nil ? fromDevice : viaDevice
     }
 
+    /// The clip in `message`, if it's one, held to the same limits as
+    /// sending. Invite links are never taken in, as on the desktop.
+    init?(_ message: Message, from peer: PeerConnection) {
+        switch message {
+        case let .clip(id, text, origin) where isValidClipID(id) && text.utf8.count <= maxText && !isInviteLink(text):
+            self.init(id: id, content: .text(text), origin: origin, peer: peer)
+        case let .image(id, png, origin) where isValidClipID(id) && png.count <= maxImage:
+            self.init(id: id, content: .image(png), origin: origin, peer: peer)
+        default:
+            return nil
+        }
+    }
+
     /// Credits `origin` when the computer said who copied it. Computers before
     /// 0.4.2 don't, so the best guess is the one that answered.
     init(id: String, content: Content, origin: Origin?, peer: PeerConnection) {
@@ -185,19 +198,114 @@ public struct SyncClient: Sendable {
     public func latest(wait: Duration = .seconds(2)) async throws -> (Received?, [Address], Seen) {
         let reached = try await reach(stopWhen: { $0 != nil }, isEmpty: { $0 == nil }) { peer -> Received? in
             try await peer.send(.latest)
-            switch try await peer.receive(wait: wait, legacySilence: true) {
-            case let .clip(id, text, origin) where isValidClipID(id) && text.utf8.count <= maxText && !isInviteLink(text):
-                return Received(id: id, content: .text(text), origin: origin, peer: peer)
-            case let .image(id, png, origin) where isValidClipID(id) && png.count <= maxImage:
-                return Received(id: id, content: .image(png), origin: origin, peer: peer)
-            case .empty: return nil
-            default: throw SyncError.transferFailed
-            }
+            let reply = try await peer.receive(wait: wait, legacySilence: true)
+            if case .empty = reply { return nil }
+            guard let received = Received(reply, from: peer) else { throw SyncError.transferFailed }
+            return received
         }
         // Devices in a group hold the same latest clip, so the first answer
         // will do. Since 0.4.2 it says who copied it.
         let seen = Seen(reached)
         return (reached.lazy.compactMap(\.value).first, reached.compactMap(\.address), seen)
+    }
+
+    /// Stays connected to every computer it can reach until cancelled, and
+    /// calls `onClip` with each one's latest clip, then with every clip they
+    /// pass on as it's copied. For while the app is open, so a copy shows up
+    /// without opening the app again. Reconnects when a connection drops.
+    public func watch(_ onClip: @escaping @Sendable (Received) async -> Void) async {
+        var delay = Duration.seconds(2)
+        while !Task.isCancelled {
+            let started = ContinuousClock.now
+            let peers = await openEach()
+            if !peers.isEmpty {
+                await withTaskGroup(of: Void.self) { listening in
+                    for peer in peers {
+                        listening.addTask { await listen(to: peer, onClip) }
+                    }
+                    // Reconnecting to all of them, rather than only the one
+                    // that dropped, also picks up a computer that came back.
+                    await listening.next()
+                    listening.cancelAll()
+                }
+            }
+            if ContinuousClock.now - started > .seconds(60) { delay = .seconds(2) }
+            try? await Task.sleep(for: delay)
+            delay = min(delay * 2, .seconds(30))
+        }
+    }
+
+    /// One connection to each computer reached, at a remembered address or
+    /// found on the network.
+    private func openEach() async -> [PeerConnection] {
+        async let searched = endpoints()
+        var peers = await open(remembered.compactMap(\.endpoint), timeout: .milliseconds(1500))
+        let found = await searched
+        let reached = Set(peers.map(\.peerDevice))
+        peers += await open(found.filter { endpoint in
+            guard case let .service(name, _, _, _) = endpoint else { return true }
+            return !reached.contains(name)
+        }, timeout: .seconds(4))
+        if Task.isCancelled {
+            peers.forEach { $0.close() }
+            return []
+        }
+        // A computer can answer at more than one address.
+        var devices = Set<String>()
+        return peers.filter { peer in
+            if devices.insert(peer.peerDevice).inserted { return true }
+            peer.close()
+            return false
+        }
+    }
+
+    private func open(_ targets: [NWEndpoint], timeout: Duration) async -> [PeerConnection] {
+        await withTaskGroup(of: PeerConnection?.self) { opening in
+            for target in targets {
+                opening.addTask { [self] in
+                    let peer = PeerConnection(endpoint: target)
+                    do {
+                        try await peer.open(group: group, device: device, name: name, devices: known, timeout: timeout)
+                        return peer
+                    } catch {
+                        peer.close()
+                        return nil
+                    }
+                }
+            }
+            var opened: [PeerConnection] = []
+            for await peer in opening {
+                if let peer { opened.append(peer) }
+            }
+            return opened
+        }
+    }
+
+    /// Returns once the connection fails or goes quiet.
+    private func listen(to peer: PeerConnection, _ onClip: @escaping @Sendable (Received) async -> Void) async {
+        defer { peer.close() }
+        await withThrowingTaskGroup(of: Void.self) { tasks in
+            // The only task that sends, since two at once could reuse a nonce.
+            tasks.addTask {
+                // Catches up on anything copied before this connected.
+                try await withTimeout(.seconds(10)) { try await peer.send(.latest) }
+                while true {
+                    // The computer drops a connection that's quiet for 45 seconds.
+                    try await Task.sleep(for: .seconds(15))
+                    try await withTimeout(.seconds(10)) { try await peer.send(.ping) }
+                }
+            }
+            tasks.addTask {
+                while true {
+                    // The computer pings every 15 seconds, so a longer silence
+                    // means it's gone, as when it sleeps or Wi-Fi changes.
+                    let message = try await peer.receive(wait: .seconds(45), pingsExtendWait: true)
+                    if let clip = Received(message, from: peer) { await onClip(clip) }
+                }
+            }
+            _ = try? await tasks.next()
+            tasks.cancelAll()
+        }
     }
 
     struct Reached<T: Sendable>: Sendable {

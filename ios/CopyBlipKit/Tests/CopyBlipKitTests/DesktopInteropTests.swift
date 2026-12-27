@@ -74,6 +74,22 @@ struct DesktopInteropTests {
         #expect(received?.id == sent.id)
     }
 
+    /// A watching phone stays connected past the desktop's 45-second idle
+    /// limit, and gets a clip copied on another desktop as it's copied.
+    @Test func watchingStaysConnectedAndGetsNewClips() async throws {
+        let (before, _) = try await setup.client(ports: [setup.ports[0]]).send(.text("before \(UUID())"))
+        let clips = WatchedClips()
+        let watching = Task { await setup.client(ports: [setup.ports[0]]).watch { await clips.add($0.id) } }
+        defer { watching.cancel() }
+        try await Task.sleep(for: .seconds(50))
+        let (after, _) = try await setup.client(ports: [setup.ports.last!]).send(.text("after \(UUID())"))
+        try await Task.sleep(for: .seconds(1))
+        watching.cancel()
+        await watching.value
+        // Once each: a reconnect would have fetched the first one again.
+        #expect(await clips.ids == [before.id, after.id])
+    }
+
     @Test func wrongGroupIsRefused() async {
         let outsider = setup.client(key: GroupKey(bytes: Data(repeating: 9, count: 32)))
         await #expect(throws: SyncError.wrongCode) { try await outsider.send(.text("nope")) }
@@ -138,4 +154,9 @@ struct DesktopInteropTests {
         let other = await Discovery.find(group: GroupKey(bytes: Data(repeating: 9, count: 32)), timeout: .seconds(1))
         #expect(other.isEmpty)
     }
+}
+
+private actor WatchedClips {
+    var ids: [String] = []
+    func add(_ id: String) { ids.append(id) }
 }

@@ -86,9 +86,10 @@ public final class PeerConnection: @unchecked Sendable {
     }
 
     /// Next message other than a keepalive ping. Device lists are kept in
-    /// `reported` rather than returned.
-    public func receive(limit: Int = maxFrame, wait: Duration = .seconds(15), legacySilence: Bool = false) async throws -> Message {
-        let deadline = ContinuousClock.now + wait
+    /// `reported` rather than returned. Gives up if none arrives within `wait`. With `pingsExtendWait`, only a
+    /// silence that long, without even a ping, gives up.
+    public func receive(limit: Int = maxFrame, wait: Duration = .seconds(15), legacySilence: Bool = false, pingsExtendWait: Bool = false) async throws -> Message {
+        var deadline = ContinuousClock.now + wait
         while true {
             guard var opener else { throw ConnectionError.closed }
             let first: Data
@@ -103,6 +104,7 @@ public final class PeerConnection: @unchecked Sendable {
             let length = try Opener.frameLength(header: first + header, limit: limit)
             let message = try opener.open(try await readProgress(length))
             self.opener = opener
+            if pingsExtendWait { deadline = ContinuousClock.now + wait }
             switch message {
             case let .blob(id, size, from):
                 guard binary, isValidClipID(id) else { throw ProtocolError.unexpectedMessage }
@@ -156,20 +158,22 @@ public final class PeerConnection: @unchecked Sendable {
     }
 
     private func waitUntilReady() async throws {
-        let once = Once()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
-                connection.stateUpdateHandler = { state in
-                    switch state {
-                    case .ready: once.run { ready.resume() }
-                    case let .failed(error), let .waiting(error): once.run { ready.resume(throwing: error) }
-                    case .cancelled: once.run { ready.resume(throwing: ConnectionError.closed) }
-                    default: break
-                    }
-                }
-                connection.start(queue: queue)
+        let ready = Outcome()
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready: ready.settle(.success(()))
+            case let .failed(error), let .waiting(error): ready.settle(.failure(error))
+            case .cancelled: ready.settle(.failure(ConnectionError.closed))
+            default: break
             }
+        }
+        try await withTaskCancellationHandler {
+            connection.start(queue: queue)
+            try await ready.value()
         } onCancel: { [connection] in
+            // Settled here too: a connection cancelled before it started
+            // never reports that it was.
+            ready.settle(.failure(CancellationError()))
             connection.cancel()
         }
     }
@@ -266,16 +270,33 @@ func withTimeout<T: Sendable>(_ limit: Duration, _ body: @escaping @Sendable () 
     }
 }
 
-/// Guards a continuation that several callbacks may try to resume.
-final class Once: @unchecked Sendable {
+/// The first result reported, for a caller that may start waiting before or
+/// after it arrives. Later results are ignored.
+final class Outcome: @unchecked Sendable {
     private let lock = NSLock()
-    private var done = false
+    private var result: Result<Void, Error>?
+    private var waiting: CheckedContinuation<Void, Error>?
 
-    func run(_ action: () -> Void) {
+    func settle(_ outcome: Result<Void, Error>) {
         lock.lock()
-        let first = !done
-        done = true
+        guard result == nil else { lock.unlock(); return }
+        result = outcome
+        let waiter = waiting
+        waiting = nil
         lock.unlock()
-        if first { action() }
+        waiter?.resume(with: outcome)
+    }
+
+    func value() async throws {
+        try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in
+            lock.lock()
+            if let result {
+                lock.unlock()
+                waiter.resume(with: result)
+            } else {
+                waiting = waiter
+                lock.unlock()
+            }
+        }
     }
 }

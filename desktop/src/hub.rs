@@ -347,6 +347,8 @@ struct State {
     last_clip: Option<Arc<Message>>,
     peers: HashMap<u64, Peer>,
     live_sockets: HashMap<u64, (IpAddr, TcpStream)>,
+    /// Devices connected to by dialing them, by device ID.
+    dialed: HashSet<String>,
     last_activity: Option<Activity>,
     next_connection: u64,
 }
@@ -1699,6 +1701,14 @@ impl Hub {
         let (sender, receiver) = mpsc::sync_channel(64);
         let connection = {
             let mut state = self.state.lock().unwrap();
+            // A device found under several names at once, or at a saved
+            // address too, has a dialer for each. The first one through wins.
+            // Connections it opened to us don't count: with both sides
+            // giving way to the other's, neither would stay.
+            if expected_device.is_some() && !state.dialed.insert(device.clone()) {
+                *established = true;
+                return Ok(());
+            }
             let connection = state.next_connection;
             state.next_connection += 1;
             state.peers.insert(
@@ -1768,6 +1778,9 @@ impl Hub {
             let mut state = self.state.lock().unwrap();
             state.peers.remove(&connection);
             state.live_sockets.remove(&connection);
+            if expected_device.is_some() {
+                state.dialed.remove(&device);
+            }
         }
         self.devices.lock().unwrap().saw(&device, &name);
         self.announce(None);
@@ -2185,6 +2198,46 @@ mod tests {
         drop(third);
         wait_until("none pending", || pending() == 0);
         drop(peer);
+    }
+
+    #[test]
+    fn several_dialers_for_one_device_leave_one_connection() {
+        let hub = |device: &str| {
+            Hub::new(
+                [4; 32],
+                device.into(),
+                device.into(),
+                Arc::new(MemoryClipboard::default()),
+            )
+        };
+        let (dialing, target) = (hub("a"), hub("b"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        target.serve(listener);
+        let targets: Vec<_> = (0..8)
+            .map(|_| Arc::new(Mutex::new(vec![address.clone()])))
+            .collect();
+        for shared in &targets {
+            dialing.dial_device("b".into(), shared.clone());
+        }
+        let connections = |hub: &Hub| hub.state.lock().unwrap().peers.len();
+        wait_until("connected", || connections(&dialing) == 1);
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(connections(&dialing), 1);
+        wait_until("extras to close", || connections(&target) == 1);
+
+        // Once it drops, it's connected to again.
+        let current = |hub: &Hub| hub.state.lock().unwrap().peers.keys().copied().max();
+        let first = current(&dialing);
+        for (_, socket) in dialing.state.lock().unwrap().live_sockets.values() {
+            socket.shutdown(Shutdown::Both).unwrap();
+        }
+        wait_until("reconnected", || {
+            connections(&dialing) == 1 && current(&dialing) > first
+        });
+        for shared in &targets {
+            shared.lock().unwrap().clear();
+        }
     }
 
     #[test]
